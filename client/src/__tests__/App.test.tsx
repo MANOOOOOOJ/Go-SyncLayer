@@ -1,45 +1,46 @@
-import { render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import type { HealthStatusDTO } from '@synclayer/shared';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
 import { App } from '../App';
-import * as api from '../services/api';
 
-describe('Phase 1 client shell', () => {
-  it('renders SyncLayer branding and live health probe data', async () => {
-    const mockHealth: HealthStatusDTO = {
-      status: 'ok',
-      service: 'go-synclayer-api',
-      phase: 1,
-      environment: 'test',
-      uptimeSeconds: 12,
-      timestamp: new Date().toISOString(),
-      realtime: { transport: 'socket.io', connectedClients: 0 },
-      database: 'unconfigured',
-      databaseNote: 'DATABASE_URL not set yet.',
-    };
-
-    vi.spyOn(api, 'fetchHealthStatus').mockResolvedValueOnce(mockHealth);
-
+describe('Phase 2 Landing Page & Routing', () => {
+  it('renders the hero headline, subtitle, CTAs, and key marketing sections', () => {
+    window.history.pushState({}, '', '/');
     render(<App />);
 
-    expect(screen.getByText('SyncLayer')).toBeInTheDocument();
-    expect(screen.getByText('Work together. Stay in sync.')).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Create. Collaborate. Innovate.' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("One shared space for your team's ideas, projects and creativity."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /Get Started/i }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('link', { name: /Explore Workspace/i })).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(screen.getByText('Online (v1.0 shell)')).toBeInTheDocument();
-      expect(screen.getByText('unconfigured')).toBeInTheDocument();
-      expect(screen.getByText('0 connected')).toBeInTheDocument();
-    });
+    expect(screen.getByRole('heading', { name: 'Design Lab' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Project Alpha' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Study Group' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Creative Board' })).toBeInTheDocument();
   });
 
-  it('displays an honest unreachable state when the API fails', async () => {
-    vi.spyOn(api, 'fetchHealthStatus').mockRejectedValueOnce(new Error('Network down'));
-
+  it('switches tabs in the interactive UI preview section', () => {
+    window.history.pushState({}, '', '/');
     render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByText('Unreachable')).toBeInTheDocument();
-      expect(screen.getByText('Network down')).toBeInTheDocument();
-    });
+    const flowchartTab = screen.getByRole('tab', { name: 'Flowchart' });
+    fireEvent.click(flowchartTab);
+    expect(flowchartTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('Sync Architecture Flow')).toBeInTheDocument();
+  });
+
+  it('navigates cleanly to honest phase placeholder routes and 404', () => {
+    window.history.pushState({}, '', '/signup');
+    const { unmount } = render(<App />);
+    expect(screen.getByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
+    expect(screen.getByText('Scheduled · Phase 4')).toBeInTheDocument();
+    unmount();
+
+    window.history.pushState({}, '', '/does-not-exist');
+    render(<App />);
+    expect(screen.getByText('404 · Not Found')).toBeInTheDocument();
   });
 });

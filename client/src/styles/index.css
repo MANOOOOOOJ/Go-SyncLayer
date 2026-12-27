@@ -34,15 +34,23 @@
   --color-status-online: #34d399;
 
   /* Elevation */
-  --shadow-soft: 0 8px 30px rgba(74, 58, 128, 0.05);
-  --shadow-card: 0 4px 18px rgba(74, 58, 128, 0.045);
-  --shadow-pill: 0 2px 12px rgba(74, 58, 128, 0.04);
+  --shadow-soft: 0 10px 36px rgba(74, 58, 128, 0.06);
+  --shadow-card: 0 4px 20px rgba(74, 58, 128, 0.045);
+  --shadow-card-hover: 0 12px 32px rgba(74, 58, 128, 0.09);
+  --shadow-pill: 0 2px 12px rgba(74, 58, 128, 0.045);
 }
 
 :root {
   --gradient-hero: linear-gradient(105deg, #fce2ec 0%, #efe4fb 52%, #cee6fd 100%);
   --gradient-cta-banner: linear-gradient(105deg, #f0effe 0%, #e3ecfe 100%);
   --gradient-brand: linear-gradient(135deg, #f472b6 0%, #a78bfa 50%, #60a5fa 100%);
+  --gradient-page-glow: radial-gradient(60% 45% at 12% 0%, rgba(252, 226, 236, 0.55) 0%, transparent 70%),
+    radial-gradient(50% 45% at 90% 8%, rgba(206, 230, 253, 0.55) 0%, transparent 72%),
+    radial-gradient(45% 35% at 50% 100%, rgba(236, 231, 252, 0.6) 0%, transparent 70%);
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 html,
@@ -53,7 +61,29 @@ body {
   overflow-x: clip;
 }
 
+*:focus-visible {
+  outline: 2px solid var(--color-accent-lavender);
+  outline-offset: 2px;
+}
+
+.bg-hero-gradient {
+  background: var(--gradient-hero);
+}
+
+.bg-cta-gradient {
+  background: var(--gradient-cta-banner);
+}
+
+.bg-dot-grid {
+  background-image: radial-gradient(rgba(124, 58, 237, 0.14) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
   *,
   *::before,
   *::after {
