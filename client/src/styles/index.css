@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+/*
+ * SyncLayer Design System Tokens
+ * Derived from the supplied pastel SaaS reference aesthetic.
+ */
+@theme {
+  /* Fonts */
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-body: "Inter", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+
+  /* Surfaces */
+  --color-canvas: #f7f5fd;
+  --color-sidebar: #f4f1fc;
+  --color-surface: #ffffff;
+  --color-nav-active: #ece7fc;
+  --color-card-tint: #f2eefd;
+
+  /* Borders */
+  --color-border-subtle: #ece9f5;
+  --color-border-sidebar: #eae6f5;
+  --color-border-lavender: #e3dcf8;
+
+  /* Typography */
+  --color-ink-primary: #111837;
+  --color-ink-secondary: #565e7b;
+  --color-ink-muted: #6b7280;
+
+  /* Brand & Pastel Accents */
+  --color-accent-pink: #f472b6;
+  --color-accent-lavender: #a78bfa;
+  --color-accent-violet: #7c3aed;
+  --color-accent-sky: #60a5fa;
+  --color-status-online: #34d399;
+
+  /* Elevation */
+  --shadow-soft: 0 8px 30px rgba(74, 58, 128, 0.05);
+  --shadow-card: 0 4px 18px rgba(74, 58, 128, 0.045);
+  --shadow-pill: 0 2px 12px rgba(74, 58, 128, 0.04);
+}
+
+:root {
+  --gradient-hero: linear-gradient(105deg, #fce2ec 0%, #efe4fb 52%, #cee6fd 100%);
+  --gradient-cta-banner: linear-gradient(105deg, #f0effe 0%, #e3ecfe 100%);
+  --gradient-brand: linear-gradient(135deg, #f472b6 0%, #a78bfa 50%, #60a5fa 100%);
+}
+
+html,
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-ink-primary);
+  font-family: var(--font-sans);
+  overflow-x: clip;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

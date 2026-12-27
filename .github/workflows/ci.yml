@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS from .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Prisma schema
+        run: npm run prisma:validate
+
+      - name: Generate Prisma client
+        run: npm run prisma:generate
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Run unit & HTTP smoke tests
+        run: npm test
+
+      - name: Build all workspaces
+        run: npm run build
+
+      # Phase 4 note: add a `postgres:16` service container + `DATABASE_URL` secret/env
+      # to verify `prisma migrate deploy` and real database integration tests in CI.
