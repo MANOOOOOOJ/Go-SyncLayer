@@ -18,6 +18,7 @@ export {
 } from './Button';
 export { Card, type CardProps, type CardVariant } from './Card';
 export { EmptyState, type EmptyStateProps } from './EmptyState';
+export { Modal, type ModalProps } from './Modal';
 export { SectionHeading, type SectionHeadingProps } from './SectionHeading';
 export { Skeleton, type SkeletonProps } from './Skeleton';
 export { WorkspaceCover, type WorkspaceCoverProps } from './WorkspaceCover';

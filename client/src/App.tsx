@@ -2,8 +2,15 @@ import { MotionConfig } from 'framer-motion';
 import { useEffect } from 'react';
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { ComingSoonPage } from './pages/ComingSoonPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { ExplorePage } from './pages/ExplorePage';
 import { LandingPage } from './pages/LandingPage';
 import { NotFoundPage } from './pages/NotFoundPage';
+import { NotificationsPage } from './pages/NotificationsPage';
+import { ProfilePage } from './pages/ProfilePage';
+import { SettingsPage } from './pages/SettingsPage';
+import { TemplatesPage } from './pages/TemplatesPage';
+import { WorkspacesPage } from './pages/WorkspacesPage';
 
 function ScrollToHash() {
   const { pathname, hash } = useLocation();
@@ -51,36 +58,16 @@ export function App() {
               />
             }
           />
-          <Route
-            path="/dashboard"
-            element={
-              <ComingSoonPage
-                title="Main Dashboard"
-                phase="Scheduled · Phase 3"
-                description="The left-sidebar, top-bar, and right-panel collaborative dashboard arrives in Phase 3 right after this design system and landing page are approved."
-              />
-            }
-          />
-          <Route
-            path="/explore"
-            element={
-              <ComingSoonPage
-                title="Explore Workspaces"
-                phase="Scheduled · Phase 5"
-                description="Public workspace discovery, workspace CRUD, invitations, and role management are scheduled for Phase 5."
-              />
-            }
-          />
-          <Route
-            path="/templates"
-            element={
-              <ComingSoonPage
-                title="Workspace Templates"
-                phase="Scheduled · Phase 5"
-                description="All 7 starter templates (Brainstorming Board, Project Planning, Mind Map, Study Planner, Team Meeting, Design Thinking, Flowchart) wire up in Phase 5."
-              />
-            }
-          />
+
+          {/* Phase 3 Application Shell & Dashboard Routes (sample data only) */}
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/workspaces" element={<WorkspacesPage />} />
+          <Route path="/templates" element={<TemplatesPage />} />
+          <Route path="/explore" element={<ExplorePage />} />
+          <Route path="/profile" element={<ProfilePage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/notifications" element={<NotificationsPage />} />
+
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </BrowserRouter>
