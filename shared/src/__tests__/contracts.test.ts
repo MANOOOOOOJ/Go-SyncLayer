@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   STARTER_TEMPLATES,
   canvasOpSchema,
+  changePasswordSchema,
   hasWorkspacePermission,
   registerSchema,
+  updateProfileSchema,
 } from '../index.js';
 
 describe('@synclayer/shared contracts', () => {
@@ -73,5 +75,28 @@ describe('@synclayer/shared contracts', () => {
       patch: { x: Number.POSITIVE_INFINITY },
     });
     expect(invalid.success).toBe(false);
+  });
+
+  it('validates changePasswordSchema and rejects unsafe avatarUrl protocols', () => {
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: 'OldPassword1',
+        newPassword: 'NewPassword2',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      changePasswordSchema.safeParse({
+        currentPassword: 'SamePassword1',
+        newPassword: 'SamePassword1',
+      }).success,
+    ).toBe(false);
+
+    expect(updateProfileSchema.safeParse({ avatarUrl: 'https://example.com/a.png' }).success).toBe(
+      true,
+    );
+    expect(updateProfileSchema.safeParse({ avatarUrl: null }).success).toBe(true);
+    expect(updateProfileSchema.safeParse({ avatarUrl: 'javascript:alert(1)' }).success).toBe(false);
+    expect(updateProfileSchema.safeParse({ avatarUrl: 'data:text/html,hi' }).success).toBe(false);
   });
 });

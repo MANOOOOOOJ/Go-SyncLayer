@@ -1,4 +1,4 @@
-import { rateLimit } from 'express-rate-limit';
+import { rateLimit, type RateLimitRequestHandler } from 'express-rate-limit';
 import { env } from '../config/env.js';
 
 export const apiRateLimiter = rateLimit({
@@ -14,3 +14,28 @@ export const apiRateLimiter = rateLimit({
     },
   },
 });
+
+export function createAuthRateLimiter(options?: {
+  max?: number;
+  windowMs?: number;
+  skipSuccessfulRequests?: boolean;
+}): RateLimitRequestHandler {
+  return rateLimit({
+    windowMs: options?.windowMs ?? 15 * 60 * 1000,
+    limit: options?.max ?? 10,
+    skipSuccessfulRequests: options?.skipSuccessfulRequests ?? false,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      error: {
+        code: 'AUTH_RATE_LIMIT_EXCEEDED',
+        message: 'Too many authentication attempts. Please try again in a few minutes.',
+      },
+    },
+  });
+}
+
+export const authRateLimiter = createAuthRateLimiter({ max: 10 });
+export const loginRateLimiter = createAuthRateLimiter({ max: 10, skipSuccessfulRequests: true });
+export const refreshRateLimiter = createAuthRateLimiter({ max: 30 });

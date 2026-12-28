@@ -21,6 +21,10 @@ export function getPrismaClient(): PrismaClient {
       connectionString: env.DATABASE_URL,
       max: 10,
       idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+    });
+    pool.on('error', (err) => {
+      console.error('[db] Unexpected PostgreSQL pool error:', err.message);
     });
     const adapter = new PrismaPg(pool);
     client = new PrismaClient({ adapter });

@@ -17,17 +17,34 @@ const finiteCoordSchema = z
   .max(SYNC_LIMITS.MAX_CANVAS_COORD);
 const finiteSizeSchema = z.number().finite().min(0).max(SYNC_LIMITS.MAX_OBJECT_SIZE);
 
+const passwordPolicySchema = z
+  .string()
+  .min(8, 'Password must be at least 8 characters')
+  .max(128, 'Password is too long')
+  .regex(/[A-Za-z]/, 'Password must include a letter')
+  .regex(/\d/, 'Password must include a number');
+
+const safeHttpUrlSchema = z
+  .url('Enter a valid URL')
+  .max(2048)
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'Avatar URL must use http:// or https://' },
+  );
+
 // ---------- Auth ----------
 
 export const registerSchema = z.object({
   name: z.string().trim().min(2, 'Name must be at least 2 characters').max(120),
   email: z.email('Enter a valid email address').trim().toLowerCase().max(255),
-  password: z
-    .string()
-    .min(8, 'Password must be at least 8 characters')
-    .max(128, 'Password is too long')
-    .regex(/[A-Za-z]/, 'Password must include a letter')
-    .regex(/\d/, 'Password must include a number'),
+  password: passwordPolicySchema,
 });
 
 export const loginSchema = z.object({
@@ -35,11 +52,21 @@ export const loginSchema = z.object({
   password: z.string().min(1, 'Password is required').max(128),
 });
 
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required').max(128),
+    newPassword: passwordPolicySchema,
+  })
+  .refine((data) => data.newPassword !== data.currentPassword, {
+    path: ['newPassword'],
+    message: 'New password must be different from your current password',
+  });
+
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
   bio: z.string().trim().max(400).nullable().optional(),
   jobTitle: z.string().trim().max(120).nullable().optional(),
-  avatarUrl: z.url().max(2048).nullable().optional(),
+  avatarUrl: safeHttpUrlSchema.nullable().optional(),
 });
 
 // ---------- Workspaces ----------

@@ -1,8 +1,9 @@
 import request from 'supertest';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
+import * as db from '../config/db.js';
 
-describe('Phase 1 server smoke tests', () => {
+describe('Server smoke tests', () => {
   const app = createApp(() => 2);
 
   it('returns API metadata on GET /', async () => {
@@ -13,13 +14,14 @@ describe('Phase 1 server smoke tests', () => {
       data: {
         name: 'Go-SyncLayer API',
         brand: 'SyncLayer',
-        phase: 1,
+        phase: 4,
         health: '/api/health',
       },
     });
   });
 
   it('reports honest database state and realtime count on GET /api/health', async () => {
+    vi.spyOn(db, 'probeDatabaseHealth').mockResolvedValueOnce({ state: 'unconfigured' });
     const res = await request(app).get('/api/health');
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
@@ -47,6 +49,7 @@ describe('Phase 1 server smoke tests', () => {
     expect(denied.status).toBe(403);
     expect(denied.body.error.code).toBe('CORS_ORIGIN_DENIED');
 
+    vi.spyOn(db, 'probeDatabaseHealth').mockResolvedValueOnce({ state: 'up' });
     const allowed = await request(app)
       .get('/api/health')
       .set('Origin', 'http://localhost:5173');

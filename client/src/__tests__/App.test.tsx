@@ -1,9 +1,14 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import * as authService from '../services/authService';
 
-describe('Phase 2 Landing Page & Routing', () => {
-  it('renders the hero headline, subtitle, CTAs, and key marketing sections', () => {
+describe('Landing Page & Public Routing', () => {
+  beforeEach(() => {
+    vi.spyOn(authService, 'fetchCurrentUser').mockRejectedValue(new Error('Unauthenticated'));
+  });
+
+  it('renders the hero headline, subtitle, CTAs, and key marketing sections', async () => {
     window.history.pushState({}, '', '/');
     render(<App />);
 
@@ -20,6 +25,10 @@ describe('Phase 2 Landing Page & Routing', () => {
     expect(screen.getByRole('heading', { name: 'Project Alpha' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Study Group' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Creative Board' })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(authService.fetchCurrentUser).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('switches tabs in the interactive UI preview section', () => {
@@ -32,11 +41,13 @@ describe('Phase 2 Landing Page & Routing', () => {
     expect(screen.getByText('Sync Architecture Flow')).toBeInTheDocument();
   });
 
-  it('navigates cleanly to honest phase placeholder routes and 404', () => {
+  it('renders the real Signup page and 404 route', async () => {
     window.history.pushState({}, '', '/signup');
     const { unmount } = render(<App />);
-    expect(screen.getByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
-    expect(screen.getByText('Scheduled · Phase 4')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Create your account' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: 'Create account' })).toBeInTheDocument();
     unmount();
 
     window.history.pushState({}, '', '/does-not-exist');

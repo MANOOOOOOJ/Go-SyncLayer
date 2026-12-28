@@ -15,7 +15,7 @@ export function createHealthRouter(getConnectedClients: () => number): Router {
       data: {
         status: isDegraded ? 'degraded' : 'ok',
         service: 'go-synclayer-api',
-        phase: 1,
+        phase: 4,
         environment: env.NODE_ENV,
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),

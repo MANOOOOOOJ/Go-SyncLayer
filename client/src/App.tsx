@@ -1,14 +1,18 @@
 import { MotionConfig } from 'framer-motion';
 import { useEffect } from 'react';
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { ComingSoonPage } from './pages/ComingSoonPage';
+import { GuestOnlyRoute } from './components/auth/GuestOnlyRoute';
+import { ProtectedRoute } from './components/auth/ProtectedRoute';
+import { AuthProvider } from './context/AuthContext';
 import { DashboardPage } from './pages/DashboardPage';
 import { ExplorePage } from './pages/ExplorePage';
 import { LandingPage } from './pages/LandingPage';
+import { LoginPage } from './pages/LoginPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SignupPage } from './pages/SignupPage';
 import { TemplatesPage } from './pages/TemplatesPage';
 import { WorkspacesPage } from './pages/WorkspacesPage';
 
@@ -34,43 +38,90 @@ function ScrollToHash() {
 export function App() {
   return (
     <MotionConfig reducedMotion="user">
-      <BrowserRouter>
-        <ScrollToHash />
-        <Routes>
-          <Route path="/" element={<LandingPage />} />
-          <Route
-            path="/login"
-            element={
-              <ComingSoonPage
-                title="Sign in to SyncLayer"
-                phase="Scheduled · Phase 4"
-                description="Authentication, bcryptjs password hashing, rotating sessions, and PostgreSQL integration are intentionally deferred until Phase 4."
-              />
-            }
-          />
-          <Route
-            path="/signup"
-            element={
-              <ComingSoonPage
-                title="Create your account"
-                phase="Scheduled · Phase 4"
-                description="Account registration and persistent user profiles activate in Phase 4 once PostgreSQL is configured and migrated."
-              />
-            }
-          />
+      <AuthProvider>
+        <BrowserRouter>
+          <ScrollToHash />
+          <Routes>
+            <Route path="/" element={<LandingPage />} />
+            <Route
+              path="/login"
+              element={
+                <GuestOnlyRoute>
+                  <LoginPage />
+                </GuestOnlyRoute>
+              }
+            />
+            <Route
+              path="/signup"
+              element={
+                <GuestOnlyRoute>
+                  <SignupPage />
+                </GuestOnlyRoute>
+              }
+            />
 
-          {/* Phase 3 Application Shell & Dashboard Routes (sample data only) */}
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/workspaces" element={<WorkspacesPage />} />
-          <Route path="/templates" element={<TemplatesPage />} />
-          <Route path="/explore" element={<ExplorePage />} />
-          <Route path="/profile" element={<ProfilePage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/notifications" element={<NotificationsPage />} />
+            {/* Protected Application Routes */}
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute>
+                  <DashboardPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/workspaces"
+              element={
+                <ProtectedRoute>
+                  <WorkspacesPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/templates"
+              element={
+                <ProtectedRoute>
+                  <TemplatesPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/explore"
+              element={
+                <ProtectedRoute>
+                  <ExplorePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/profile"
+              element={
+                <ProtectedRoute>
+                  <ProfilePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/settings"
+              element={
+                <ProtectedRoute>
+                  <SettingsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/notifications"
+              element={
+                <ProtectedRoute>
+                  <NotificationsPage />
+                </ProtectedRoute>
+              }
+            />
 
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
-      </BrowserRouter>
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </BrowserRouter>
+      </AuthProvider>
     </MotionConfig>
   );
 }

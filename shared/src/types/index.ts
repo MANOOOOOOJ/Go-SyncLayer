@@ -65,6 +65,16 @@ export interface PublicUserDTO {
   jobTitle: string | null;
 }
 
+export interface SessionDTO {
+  id: string;
+  userAgent: string | null;
+  ipAddress: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
 // ---------- Workspaces ----------
 
 export interface WorkspaceSummaryDTO {

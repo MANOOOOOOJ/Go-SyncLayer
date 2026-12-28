@@ -11,8 +11,7 @@ server/src/generated/
 
 # Environment & Secrets (NEVER commit real secrets)
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
 
 # Logs & Coverage

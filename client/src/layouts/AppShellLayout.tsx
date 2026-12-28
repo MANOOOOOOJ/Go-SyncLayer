@@ -18,7 +18,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import { SyncLayerLogo } from '../components/brand/SyncLayerLogo';
 import { Avatar, Badge, Button, ButtonLink, Modal } from '../components/ui';
-import { SAMPLE_CURRENT_USER, SAMPLE_NOTIFICATIONS } from '../data/sampleDashboardData';
+import { useAuth } from '../context/AuthContext';
+import { SAMPLE_NOTIFICATIONS } from '../data/sampleDashboardData';
 import { useClickOutside } from '../hooks/useClickOutside';
 import { cn } from '../utils/cn';
 
@@ -44,11 +45,26 @@ export function AppShellLayout({
   onSearchChange,
   searchPlaceholder = 'Search workspaces... (⌘ + K)',
 }: AppShellLayoutProps) {
+  const { user, logout } = useAuth();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [localSearch, setLocalSearch] = useState('');
+
+  const displayName = user?.name ?? 'User';
+  const displayEmail = user?.email ?? '';
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await logout();
+      setProfileOpen(false);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
@@ -311,8 +327,9 @@ export function AppShellLayout({
                   className="inline-flex items-center rounded-full p-0.5 ring-2 ring-white transition-shadow hover:ring-border-lavender"
                 >
                   <Avatar
-                    name={SAMPLE_CURRENT_USER.shortName}
-                    tone={SAMPLE_CURRENT_USER.tone}
+                    name={displayName}
+                    src={user?.avatarUrl}
+                    tone="lavender"
                     size="md"
                     online
                   />
@@ -328,10 +345,8 @@ export function AppShellLayout({
                       className="absolute top-12 right-0 z-40 w-60 rounded-2xl border border-border-subtle bg-surface p-2 shadow-soft"
                     >
                       <div className="border-b border-border-subtle px-3 py-2.5">
-                        <p className="text-sm font-bold text-ink-primary">
-                          {SAMPLE_CURRENT_USER.name}
-                        </p>
-                        <p className="text-xs text-ink-muted">{SAMPLE_CURRENT_USER.roleTitle}</p>
+                        <p className="truncate text-sm font-bold text-ink-primary">{displayName}</p>
+                        <p className="truncate text-xs text-ink-muted">{displayEmail}</p>
                       </div>
                       <div className="py-1.5">
                         <Link
@@ -370,11 +385,12 @@ export function AppShellLayout({
                       <div className="border-t border-border-subtle pt-1.5">
                         <button
                           type="button"
-                          disabled
-                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-ink-muted opacity-70"
+                          disabled={signingOut}
+                          onClick={handleSignOut}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium text-[#be123c] transition-colors hover:bg-[#fff1f2] disabled:opacity-60"
                         >
                           <LogOut className="h-4 w-4" />
-                          <span>Sign out (Phase 4)</span>
+                          <span>{signingOut ? 'Signing out...' : 'Sign out'}</span>
                         </button>
                       </div>
                     </motion.div>
