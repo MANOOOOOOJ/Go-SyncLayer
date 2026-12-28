@@ -100,6 +100,49 @@ export const createInvitationSchema = z.object({
   expiresInHours: z.number().int().min(1).max(720).default(168), // 7 days default
 });
 
+export const uuidParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+});
+
+export const memberParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  userId: z.uuid('Invalid user ID'),
+});
+
+export const inviteParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  inviteId: z.uuid('Invalid invitation ID'),
+});
+
+export const templateKeyParamSchema = z.object({
+  key: z.string().trim().min(2).max(64),
+});
+
+export const transferOwnershipSchema = z.object({
+  newOwnerUserId: z.uuid('Select a valid member'),
+});
+
+export const invitationTokenBodySchema = z.object({
+  token: z.string().trim().min(20, 'Invalid invitation token').max(256),
+});
+
+export const listWorkspacesQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  visibility: z.enum(WORKSPACE_VISIBILITIES).optional(),
+  archived: z.enum(['true', 'false']).optional(),
+  sort: z.enum(['updated', 'created', 'name']).default('updated'),
+  page: z.coerce.number().int().min(1).max(1000).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+});
+
+export const exploreQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  templateKey: z.string().trim().max(64).optional(),
+  sort: z.enum(['updated', 'members', 'newest']).default('updated'),
+  page: z.coerce.number().int().min(1).max(1000).default(1),
+  limit: z.coerce.number().int().min(1).max(30).default(12),
+});
+
 // ---------- Canvas Objects & Ops ----------
 
 export const freehandPropsSchema = z.object({

@@ -226,15 +226,31 @@ describeDb('Auth API integration tests (real PostgreSQL)', () => {
       const access4 = extractCookieValue(reloginCookies, ACCESS_COOKIE_NAME)!;
       const refresh4 = extractCookieValue(reloginCookies, REFRESH_COOKIE_NAME)!;
 
-      // 12. Concurrent double-refresh race test: only one succeeds, collision triggers reuse revocation
+      // 12. Concurrent double-refresh race test: only one succeeds, collision triggers full family revocation
       const [rRaceA, rRaceB] = await Promise.all([
         request(app).post('/api/auth/refresh').set('Cookie', `${REFRESH_COOKIE_NAME}=${refresh4}`),
         request(app).post('/api/auth/refresh').set('Cookie', `${REFRESH_COOKIE_NAME}=${refresh4}`),
       ]);
       const statuses = [rRaceA.status, rRaceB.status].sort();
       expect(statuses).toEqual([200, 401]);
+      const winner = rRaceA.status === 200 ? rRaceA : rRaceB;
       const loser = rRaceA.status === 401 ? rRaceA : rRaceB;
       expect(loser.body.error.code).toBe('REFRESH_TOKEN_REUSED');
+
+      // Winner's newly issued access & refresh tokens MUST also be revoked after the race
+      const winnerCookies = winner.headers['set-cookie'] as unknown as string[];
+      const winnerAccess = extractCookieValue(winnerCookies, ACCESS_COOKIE_NAME)!;
+      const winnerRefresh = extractCookieValue(winnerCookies, REFRESH_COOKIE_NAME)!;
+      const winnerMe = await request(app)
+        .get('/api/auth/me')
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${winnerAccess}`);
+      expect(winnerMe.status).toBe(401);
+      expect(winnerMe.body.error.code).toBe('SESSION_REVOKED');
+      const winnerRefreshRes = await request(app)
+        .post('/api/auth/refresh')
+        .set('Cookie', `${REFRESH_COOKIE_NAME}=${winnerRefresh}`);
+      expect(winnerRefreshRes.status).toBe(401);
+      expect(winnerRefreshRes.body.error.code).toBe('REFRESH_TOKEN_REUSED');
 
       // 13. Logout revokes session & clears cookies (re-login once since race revoked family)
       const finalLogin = await request(app)

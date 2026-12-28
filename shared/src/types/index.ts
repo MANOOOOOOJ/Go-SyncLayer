@@ -3,6 +3,8 @@ import type {
   InvitationRole,
   PlanTier,
   PresenceStatus,
+  TemplateMetadata,
+  TemplateObjectBlueprint,
   WorkspaceCoverKey,
   WorkspaceRole,
   WorkspaceVisibility,
@@ -25,6 +27,14 @@ export interface ApiErrorBody {
 }
 
 export type ApiResponse<T> = ApiSuccess<T> | ApiErrorBody;
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
 
 // ---------- Health ----------
 
@@ -87,11 +97,32 @@ export interface WorkspaceSummaryDTO {
   visibility: WorkspaceVisibility;
   templateKey: string | null;
   ownerId: string;
+  isArchived: boolean;
   memberCount: number;
   myRole: WorkspaceRole | null;
   primaryDocumentId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WorkspacePermissionsDTO {
+  canUpdate: boolean;
+  canDelete: boolean;
+  canInvite: boolean;
+  canManageMembers: boolean;
+  canLeave: boolean;
+  canTransferOwnership: boolean;
+  canWriteCanvas: boolean;
+}
+
+export interface WorkspaceDetailDTO extends WorkspaceSummaryDTO {
+  owner: PublicUserDTO;
+  documents: Array<{
+    id: string;
+    title: string;
+    updatedAt: string;
+  }>;
+  permissions: WorkspacePermissionsDTO;
 }
 
 export interface WorkspaceMemberDTO {
@@ -115,6 +146,33 @@ export interface InvitationDTO {
   revokedAt: string | null;
   acceptedAt: string | null;
   createdAt: string;
+}
+
+export interface InvitationCreatedDTO {
+  invitation: InvitationDTO;
+  /** Raw token is returned ONCE at creation time and never stored or re-exposed. */
+  rawToken: string;
+  /** Uses URL hash fragment (`/invite#token=...`) so tokens are never sent in paths or query strings. */
+  invitePath: string;
+}
+
+export type InvitationPreviewStatus = 'VALID' | 'EXPIRED' | 'REVOKED' | 'EXHAUSTED' | 'ARCHIVED';
+
+export interface InvitationPreviewDTO {
+  workspaceName: string;
+  workspaceDescription: string | null;
+  coverKey: string;
+  visibility: WorkspaceVisibility;
+  role: InvitationRole;
+  requiresEmailMatch: boolean;
+  maskedEmail: string | null;
+  expiresAt: string;
+  status: InvitationPreviewStatus;
+}
+
+export interface TemplateDetailDTO extends TemplateMetadata {
+  objectCount: number;
+  blueprints: readonly TemplateObjectBlueprint[];
 }
 
 // ---------- Canvas Objects & Sync Ops ----------

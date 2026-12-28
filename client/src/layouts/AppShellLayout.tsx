@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Link, NavLink } from 'react-router-dom';
+import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { SyncLayerLogo } from '../components/brand/SyncLayerLogo';
 import { Avatar, Badge, Button, ButtonLink, Modal } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
@@ -46,6 +46,7 @@ export function AppShellLayout({
   searchPlaceholder = 'Search workspaces... (⌘ + K)',
 }: AppShellLayoutProps) {
   const { user, logout } = useAuth();
+  const navigate = useNavigate();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -61,6 +62,7 @@ export function AppShellLayout({
     try {
       await logout();
       setProfileOpen(false);
+      navigate('/login', { replace: true });
     } finally {
       setSigningOut(false);
     }

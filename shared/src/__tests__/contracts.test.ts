@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   STARTER_TEMPLATES,
+  TEMPLATE_BLUEPRINTS,
+  canvasObjectPropsSchema,
   canvasOpSchema,
   changePasswordSchema,
+  exploreQuerySchema,
   hasWorkspacePermission,
+  invitationTokenBodySchema,
+  listWorkspacesQuerySchema,
   registerSchema,
+  transferOwnershipSchema,
   updateProfileSchema,
 } from '../index.js';
 
@@ -98,5 +104,35 @@ describe('@synclayer/shared contracts', () => {
     expect(updateProfileSchema.safeParse({ avatarUrl: null }).success).toBe(true);
     expect(updateProfileSchema.safeParse({ avatarUrl: 'javascript:alert(1)' }).success).toBe(false);
     expect(updateProfileSchema.safeParse({ avatarUrl: 'data:text/html,hi' }).success).toBe(false);
+  });
+
+  it('validates ownership transfer permission, Phase 5 query/invite schemas, and all 7 template blueprints', () => {
+    expect(hasWorkspacePermission('OWNER', 'ownership:transfer')).toBe(true);
+    expect(hasWorkspacePermission('EDITOR', 'ownership:transfer')).toBe(false);
+    expect(hasWorkspacePermission('VIEWER', 'ownership:transfer')).toBe(false);
+    expect(hasWorkspacePermission(null, 'ownership:transfer', 'PUBLIC')).toBe(false);
+
+    expect(
+      transferOwnershipSchema.safeParse({ newOwnerUserId: '11111111-1111-4111-8111-111111111111' })
+        .success,
+    ).toBe(true);
+    expect(transferOwnershipSchema.safeParse({ newOwnerUserId: 'not-a-uuid' }).success).toBe(false);
+
+    expect(invitationTokenBodySchema.safeParse({ token: 'a'.repeat(32) }).success).toBe(true);
+    expect(invitationTokenBodySchema.safeParse({ token: 'short' }).success).toBe(false);
+
+    expect(listWorkspacesQuerySchema.safeParse({ page: '2', limit: '10', sort: 'name' }).success).toBe(true);
+    expect(listWorkspacesQuerySchema.safeParse({ limit: '500' }).success).toBe(false);
+    expect(exploreQuerySchema.safeParse({ sort: 'members', limit: '12' }).success).toBe(true);
+    expect(exploreQuerySchema.safeParse({ limit: '100' }).success).toBe(false);
+
+    for (const tpl of STARTER_TEMPLATES) {
+      const blueprints = TEMPLATE_BLUEPRINTS[tpl.key];
+      expect(blueprints, `missing blueprint for ${tpl.key}`).toBeDefined();
+      expect(blueprints!.length).toBeGreaterThan(0);
+      for (const obj of blueprints!) {
+        expect(canvasObjectPropsSchema.safeParse(obj.props).success).toBe(true);
+      }
+    }
   });
 });

@@ -39,3 +39,16 @@ export function createAuthRateLimiter(options?: {
 export const authRateLimiter = createAuthRateLimiter({ max: 10 });
 export const loginRateLimiter = createAuthRateLimiter({ max: 10, skipSuccessfulRequests: true });
 export const refreshRateLimiter = createAuthRateLimiter({ max: 30 });
+export const inviteRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    ok: false,
+    error: {
+      code: 'INVITE_RATE_LIMIT_EXCEEDED',
+      message: 'Too many invitation requests. Please wait a few minutes and try again.',
+    },
+  },
+});

@@ -1,7 +1,8 @@
 import { registerSchema } from '@synclayer/shared';
 import { ArrowRight, Eye, EyeOff } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { getSafeNextPath } from '../components/auth/ProtectedRoute';
 import { Badge, Button, Card, Input } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { MarketingLayout } from '../layouts/MarketingLayout';
@@ -10,6 +11,8 @@ import { ApiClientError } from '../services/api';
 export function SignupPage() {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextParam = searchParams.get('next');
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -44,7 +47,7 @@ export function SignupPage() {
     setSubmitting(true);
     try {
       await register(parsed.data);
-      navigate('/dashboard', { replace: true });
+      navigate(getSafeNextPath(nextParam, '/dashboard'), { replace: true });
     } catch (error) {
       setFormError(
         error instanceof ApiClientError
@@ -139,7 +142,10 @@ export function SignupPage() {
 
           <p className="mt-6 text-center text-sm text-ink-secondary">
             Already have an account?{' '}
-            <Link to="/login" className="font-semibold text-accent-violet hover:underline">
+            <Link
+              to={nextParam ? `/login?next=${encodeURIComponent(nextParam)}` : '/login'}
+              className="font-semibold text-accent-violet hover:underline"
+            >
               Sign in
             </Link>
           </p>

@@ -28,6 +28,7 @@ export const WORKSPACE_PERMISSIONS = [
   'workspace:read',
   'workspace:update',
   'workspace:delete',
+  'ownership:transfer',
   'member:invite',
   'member:manage',
   'member:leave',
@@ -42,6 +43,7 @@ const ROLE_PERMISSION_MATRIX: Record<WorkspaceRole, readonly WorkspacePermission
     'workspace:read',
     'workspace:update',
     'workspace:delete',
+    'ownership:transfer',
     'member:invite',
     'member:manage',
     'canvas:read',
@@ -194,6 +196,13 @@ export const STARTER_TEMPLATES: readonly TemplateMetadata[] = [
   },
 ] as const;
 
+export const INVITE_LIMITS = {
+  DEFAULT_EXPIRY_HOURS: 168,
+  MAX_EXPIRY_HOURS: 720,
+  DEFAULT_LINK_MAX_USES: 10,
+  MAX_USES_CAP: 100,
+} as const;
+
 export function getWorkspaceRoom(workspaceId: string): string {
   return `workspace:${workspaceId}`;
 }
@@ -205,3 +214,5 @@ export function getDocumentRoom(documentId: string): string {
 export function getUserRoom(userId: string): string {
   return `user:${userId}`;
 }
+
+export * from './templates.js';

@@ -8,7 +8,11 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { notFoundHandler } from './middleware/notFound.js';
 import { apiRateLimiter } from './middleware/rateLimiter.js';
 import { createAuthRouter } from './routes/auth.routes.js';
+import { createExploreRouter } from './routes/explore.routes.js';
 import { createHealthRouter } from './routes/health.routes.js';
+import { createInvitationRouter } from './routes/invitation.routes.js';
+import { createTemplateRouter } from './routes/template.routes.js';
+import { createWorkspaceRouter } from './routes/workspace.routes.js';
 
 export function createApp(getConnectedClients: () => number = () => 0): Express {
   const app = express();
@@ -27,7 +31,7 @@ export function createApp(getConnectedClients: () => number = () => 0): Express 
       data: {
         name: 'Go-SyncLayer API',
         brand: 'SyncLayer',
-        phase: 4,
+        phase: 5,
         health: '/api/health',
       },
     });
@@ -35,6 +39,10 @@ export function createApp(getConnectedClients: () => number = () => 0): Express 
 
   app.use('/api/health', createHealthRouter(getConnectedClients));
   app.use('/api/auth', createAuthRouter());
+  app.use('/api/workspaces', createWorkspaceRouter());
+  app.use('/api/invitations', createInvitationRouter());
+  app.use('/api/templates', createTemplateRouter());
+  app.use('/api/explore', createExploreRouter());
 
   app.use(notFoundHandler);
   app.use(errorHandler);

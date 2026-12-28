@@ -14,7 +14,7 @@ describe('Server smoke tests', () => {
       data: {
         name: 'Go-SyncLayer API',
         brand: 'SyncLayer',
-        phase: 4,
+        phase: 5,
         health: '/api/health',
       },
     });

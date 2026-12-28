@@ -57,6 +57,31 @@ export function hashRefreshToken(rawToken: string): string {
   return crypto.createHmac('sha256', env.JWT_REFRESH_SECRET).update(rawToken).digest('hex');
 }
 
+export function generateInvitationToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+/**
+ * Domain-separated HMAC-SHA256 digest for workspace invitation tokens.
+ * Cryptographically isolated from refresh-token hashes without requiring extra secrets.
+ */
+export function hashInvitationToken(rawToken: string): string {
+  assertAuthSecretsConfigured();
+  return crypto
+    .createHmac('sha256', env.JWT_REFRESH_SECRET)
+    .update(`invite:${rawToken}`)
+    .digest('hex');
+}
+
+export function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return '***';
+  const dotIdx = domain.lastIndexOf('.');
+  const domainHead = dotIdx > 0 ? domain.slice(0, dotIdx) : domain;
+  const domainTld = dotIdx > 0 ? domain.slice(dotIdx) : '';
+  return `${local[0] ?? '*'}***@${domainHead[0] ?? '*'}***${domainTld}`;
+}
+
 export function parseDurationToMs(duration: string, fallbackMs: number): number {
   const match = /^(\d+)\s*([smhd])$/i.exec(duration.trim());
   if (!match) return fallbackMs;

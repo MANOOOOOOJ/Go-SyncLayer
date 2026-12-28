@@ -6,6 +6,7 @@ import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { AuthProvider } from './context/AuthContext';
 import { DashboardPage } from './pages/DashboardPage';
 import { ExplorePage } from './pages/ExplorePage';
+import { InviteAcceptPage } from './pages/InviteAcceptPage';
 import { LandingPage } from './pages/LandingPage';
 import { LoginPage } from './pages/LoginPage';
 import { NotFoundPage } from './pages/NotFoundPage';
@@ -14,6 +15,7 @@ import { ProfilePage } from './pages/ProfilePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SignupPage } from './pages/SignupPage';
 import { TemplatesPage } from './pages/TemplatesPage';
+import { WorkspaceDetailPage } from './pages/WorkspaceDetailPage';
 import { WorkspacesPage } from './pages/WorkspacesPage';
 
 function ScrollToHash() {
@@ -60,6 +62,12 @@ export function App() {
               }
             />
 
+            {/* Public read-only discovery & hash-fragment invitation acceptance */}
+            <Route path="/explore" element={<ExplorePage />} />
+            <Route path="/invite" element={<InviteAcceptPage />} />
+            {/* Server enforces PUBLIC/member/archived access on /workspaces/:id */}
+            <Route path="/workspaces/:id" element={<WorkspaceDetailPage />} />
+
             {/* Protected Application Routes */}
             <Route
               path="/dashboard"
@@ -82,14 +90,6 @@ export function App() {
               element={
                 <ProtectedRoute>
                   <TemplatesPage />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/explore"
-              element={
-                <ProtectedRoute>
-                  <ExplorePage />
                 </ProtectedRoute>
               }
             />

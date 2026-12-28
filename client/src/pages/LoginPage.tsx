@@ -138,7 +138,14 @@ export function LoginPage() {
 
           <p className="mt-6 text-center text-sm text-ink-secondary">
             New to SyncLayer?{' '}
-            <Link to="/signup" className="font-semibold text-accent-violet hover:underline">
+            <Link
+              to={
+                searchParams.get('next')
+                  ? `/signup?next=${encodeURIComponent(searchParams.get('next') ?? '')}`
+                  : '/signup'
+              }
+              className="font-semibold text-accent-violet hover:underline"
+            >
               Create an account
             </Link>
           </p>
