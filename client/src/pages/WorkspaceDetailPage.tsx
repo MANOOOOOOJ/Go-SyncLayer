@@ -366,8 +366,8 @@ export function WorkspaceDetailPage() {
               ))}
             </ul>
             <p className="mt-4 text-xs text-ink-muted">
-              Open the board to inspect the viewport, pan, zoom, and toggle the dot grid. Drawing
-              tools arrive in Milestone 6C.
+              Open the board to use drawing tools, shapes, sticky notes, images, comments, version
+              history, exports, and presentation mode.
             </p>
           </Card>
 
