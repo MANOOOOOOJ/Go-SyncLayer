@@ -3,6 +3,7 @@ import type { SessionDTO, UserDTO } from '@synclayer/shared';
 import { getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import { disconnectRevokedUser } from '../socket/realtimeBus.js';
 import { AppError } from '../utils/AppError.js';
 import {
   assertAuthSecretsConfigured,
@@ -188,7 +189,7 @@ export async function loginUser(
 
 type RotateOutcome =
   | { status: 'ok'; tokens: IssuedAuthTokens }
-  | { status: 'reused' }
+  | { status: 'reused'; userId: string }
   | { status: 'expired' }
   | { status: 'invalid' };
 
@@ -249,7 +250,7 @@ export async function rotateRefreshToken(
         },
         data: { revokedAt: now },
       });
-      return { status: 'reused' };
+      return { status: 'reused', userId: existing.userId };
     }
 
     const nextRefreshToken = generateRefreshToken();
@@ -288,6 +289,7 @@ export async function rotateRefreshToken(
   );
 
   if (outcome.status === 'reused') {
+    await disconnectRevokedUser(outcome.userId, 'REFRESH_TOKEN_REUSED');
     throw new AppError(
       401,
       'REFRESH_TOKEN_REUSED',
@@ -307,16 +309,24 @@ export async function rotateRefreshToken(
 export async function revokeCurrentSession(
   rawRefreshToken: string | undefined,
   accessSessionId: string | undefined,
-): Promise<void> {
+): Promise<string[]> {
   const db = getPrismaClient();
   const now = new Date();
+  const revokedSessionIds = new Set<string>();
 
   if (rawRefreshToken && env.isAuthConfigured) {
     const tokenHash = hashRefreshToken(rawRefreshToken);
-    await db.session.updateMany({
-      where: { tokenHash, revokedAt: null },
-      data: { revokedAt: now },
+    const matching = await db.session.findUnique({
+      where: { tokenHash },
+      select: { id: true },
     });
+    if (matching) {
+      await db.session.updateMany({
+        where: { id: matching.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      revokedSessionIds.add(matching.id);
+    }
   }
 
   if (accessSessionId) {
@@ -324,7 +334,10 @@ export async function revokeCurrentSession(
       where: { id: accessSessionId, revokedAt: null },
       data: { revokedAt: now },
     });
+    revokedSessionIds.add(accessSessionId);
   }
+
+  return Array.from(revokedSessionIds);
 }
 
 export async function revokeAllUserSessions(userId: string): Promise<number> {

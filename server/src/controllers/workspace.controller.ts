@@ -14,7 +14,33 @@ import {
   transferWorkspaceOwnership,
   updateWorkspace,
 } from '../services/workspace.service.js';
+import {
+  notifyWorkspaceDeleted,
+  notifyWorkspaceRoleChanged,
+  notifyWorkspaceUpdated,
+} from '../socket/realtimeBus.js';
 import { AppError } from '../utils/AppError.js';
+
+function toBroadcastWorkspaceSummary(detail: WorkspaceDetailDTO): WorkspaceSummaryDTO {
+  // Strip private detail fields (members, documents, owner permissions) before room broadcast.
+  return {
+    id: detail.id,
+    name: detail.name,
+    slug: detail.slug,
+    description: detail.description,
+    coverKey: detail.coverKey,
+    coverUrl: detail.coverUrl,
+    visibility: detail.visibility,
+    templateKey: detail.templateKey,
+    ownerId: detail.ownerId,
+    isArchived: detail.isArchived,
+    memberCount: detail.memberCount,
+    myRole: null,
+    primaryDocumentId: detail.primaryDocumentId,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+  };
+}
 
 export const listWorkspacesController: RequestHandler = async (req, res) => {
   if (!req.auth) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
@@ -54,6 +80,7 @@ export const updateWorkspaceController: RequestHandler = async (req, res) => {
     req.workspace.isArchived,
     req.body,
   );
+  await notifyWorkspaceUpdated(req.workspace.id, toBroadcastWorkspaceSummary(workspace));
   const body: ApiSuccess<{ workspace: WorkspaceDetailDTO }> = { ok: true, data: { workspace } };
   res.status(200).json(body);
 };
@@ -61,6 +88,7 @@ export const updateWorkspaceController: RequestHandler = async (req, res) => {
 export const deleteWorkspaceController: RequestHandler = async (req, res) => {
   if (!req.workspace) throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
   await deleteWorkspace(req.workspace.id);
+  await notifyWorkspaceDeleted(req.workspace.id);
   const body: ApiSuccess<{ deleted: true }> = { ok: true, data: { deleted: true } };
   res.status(200).json(body);
 };
@@ -75,6 +103,8 @@ export const transferOwnershipController: RequestHandler = async (req, res) => {
     newOwnerUserId,
     req.workspace.isArchived,
   );
+  await notifyWorkspaceRoleChanged(req.workspace.id, req.auth.userId, 'EDITOR');
+  await notifyWorkspaceRoleChanged(req.workspace.id, newOwnerUserId, 'OWNER');
   const body: ApiSuccess<{ workspace: WorkspaceDetailDTO }> = { ok: true, data: { workspace } };
   res.status(200).json(body);
 };

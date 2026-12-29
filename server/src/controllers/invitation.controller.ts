@@ -18,6 +18,10 @@ import {
   revokeWorkspaceInvitation,
   updateWorkspaceMemberRole,
 } from '../services/invitation.service.js';
+import {
+  evictUserFromWorkspace,
+  notifyWorkspaceRoleChanged,
+} from '../socket/realtimeBus.js';
 import { AppError } from '../utils/AppError.js';
 
 export const listMembersController: RequestHandler = async (req, res) => {
@@ -38,6 +42,7 @@ export const updateMemberRoleController: RequestHandler = async (req, res) => {
     role,
     req.workspace.isArchived,
   );
+  await notifyWorkspaceRoleChanged(req.workspace.id, userId, role);
   const body: ApiSuccess<{ member: WorkspaceMemberDTO }> = { ok: true, data: { member } };
   res.status(200).json(body);
 };
@@ -51,6 +56,7 @@ export const removeMemberController: RequestHandler = async (req, res) => {
     userId,
     req.workspace.isArchived,
   );
+  await evictUserFromWorkspace(req.workspace.id, userId, 'REMOVED');
   const body: ApiSuccess<{ removed: true }> = { ok: true, data: { removed: true } };
   res.status(200).json(body);
 };
@@ -60,6 +66,7 @@ export const leaveWorkspaceController: RequestHandler = async (req, res) => {
     throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
   }
   await leaveWorkspace(req.workspace.id, req.auth.userId, req.auth.user.name, req.workspaceRole);
+  await evictUserFromWorkspace(req.workspace.id, req.auth.userId, 'LEFT');
   const body: ApiSuccess<{ left: true }> = { ok: true, data: { left: true } };
   res.status(200).json(body);
 };

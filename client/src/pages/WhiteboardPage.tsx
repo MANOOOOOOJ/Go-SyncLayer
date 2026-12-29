@@ -80,6 +80,7 @@ import {
   zoomAroundPoint,
 } from '../components/whiteboard/engine/viewport';
 import { useAuth } from '../context/AuthContext';
+import { useRealtime } from '../context/RealtimeContext';
 import { ApiClientError } from '../services/api';
 import { uploadWorkspaceAsset } from '../services/assetService';
 import {
@@ -133,6 +134,15 @@ const noop = () => {};
 export function WhiteboardPage() {
   const { id: workspaceId, documentId } = useParams<{ id: string; documentId: string }>();
   const { user, isAuthenticated } = useAuth();
+  const {
+    connectionState,
+    joinWorkspace,
+    leaveWorkspace,
+    setPresenceStatus,
+    getWorkspacePresence,
+    subscribeMemberChanged,
+    subscribeWorkspaceUpdated,
+  } = useRealtime();
   const currentUserId = user?.id ?? null;
 
   const stageSize = useStageSize();
@@ -802,6 +812,77 @@ export function WhiteboardPage() {
       setIsSyncingDelta(false);
     }
   }, [isSyncingDelta, queueSnapshot.status, announce, loadComments]);
+
+  // Phase 7A: join verified workspace/document room & maintain live presence (zero canvas ops).
+  const loadedWorkspaceId = snapshot?.workspace.id ?? null;
+  const loadedDocumentId = snapshot?.document.id ?? null;
+  const loadedIsArchived = snapshot?.workspace.isArchived ?? false;
+  const liveOnlineUsers = loadedWorkspaceId ? getWorkspacePresence(loadedWorkspaceId) : [];
+
+  useEffect(() => {
+    if (!isAuthenticated || !loadedWorkspaceId || !loadedDocumentId) return;
+    if (connectionState !== 'connected') return;
+
+    let cancelled = false;
+    void joinWorkspace(loadedWorkspaceId, loadedDocumentId).then((res) => {
+      if (cancelled || !res.ok) return;
+      const desired = canWrite && !presenting && !loadedIsArchived ? 'EDITING' : 'VIEWING';
+      setPresenceStatus(loadedWorkspaceId, desired);
+    });
+
+    return () => {
+      cancelled = true;
+      leaveWorkspace(loadedWorkspaceId);
+    };
+  }, [
+    isAuthenticated,
+    loadedWorkspaceId,
+    loadedDocumentId,
+    connectionState,
+    joinWorkspace,
+    leaveWorkspace,
+    setPresenceStatus,
+    // Deliberately keep status transitions in the dedicated effect below to avoid leave/rejoin churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !loadedWorkspaceId || connectionState !== 'connected') return;
+    const desired = canWrite && !presenting && !loadedIsArchived ? 'EDITING' : 'VIEWING';
+    setPresenceStatus(loadedWorkspaceId, desired);
+  }, [isAuthenticated, loadedWorkspaceId, connectionState, canWrite, presenting, loadedIsArchived, setPresenceStatus]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !loadedWorkspaceId) return;
+    const unsubMember = subscribeMemberChanged((payload) => {
+      if (payload.workspaceId !== loadedWorkspaceId) return;
+      if (payload.userId !== currentUserId) return;
+      if (payload.action === 'REMOVED') {
+        setNotice('Your access to this workspace was removed.');
+        announce('Your access to this workspace was removed');
+        setSnapshot(null);
+        setError('Your access to this workspace has been revoked.');
+      } else if (payload.action === 'ROLE_CHANGED') {
+        void handleSyncLatest();
+      }
+    });
+    const unsubUpdated = subscribeWorkspaceUpdated((payload) => {
+      if (payload.id !== loadedWorkspaceId) return;
+      void handleSyncLatest();
+    });
+    return () => {
+      unsubMember();
+      unsubUpdated();
+    };
+  }, [
+    isAuthenticated,
+    loadedWorkspaceId,
+    currentUserId,
+    subscribeMemberChanged,
+    subscribeWorkspaceUpdated,
+    handleSyncLatest,
+    announce,
+  ]);
 
   useEffect(() => {
     if (!snapshot || stageSize.width <= 0 || stageSize.height <= 0) return;
@@ -1632,6 +1713,8 @@ export function WhiteboardPage() {
       versionsOpen={versionsOpen}
       presentationMode={presenting}
       presentButtonRef={presentButtonRef}
+      connectionState={connectionState}
+      onlineUsers={liveOnlineUsers}
       onEnterPresentation={handleEnterPresentation}
       onToggleVersions={() => {
         setVersionsOpen((prev) => {

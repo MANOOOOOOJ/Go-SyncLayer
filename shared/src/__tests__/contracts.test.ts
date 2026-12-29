@@ -18,6 +18,7 @@ import {
   invitationTokenBodySchema,
   listCommentsQuerySchema,
   listWorkspacesQuerySchema,
+  presenceStatusPayloadSchema,
   registerSchema,
   restoreVersionSchema,
   toggleReactionSchema,
@@ -27,6 +28,8 @@ import {
   updateProfileSchema,
   validateCanvasObjectPropsByType,
   versionParamSchema,
+  workspaceJoinPayloadSchema,
+  workspaceLeavePayloadSchema,
 } from '../index.js';
 
 describe('@synclayer/shared contracts', () => {
@@ -466,6 +469,52 @@ describe('@synclayer/shared contracts', () => {
             props: { text: 'not an image' },
           },
         ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates Phase 7A socket room/presence payloads strictly and rejects spoofed fields', () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const documentId = '22222222-2222-4222-8222-222222222222';
+
+    expect(workspaceJoinPayloadSchema.safeParse({ workspaceId }).success).toBe(true);
+    expect(workspaceJoinPayloadSchema.safeParse({ workspaceId, documentId }).success).toBe(true);
+    expect(workspaceJoinPayloadSchema.safeParse({ workspaceId: 'not-a-uuid' }).success).toBe(false);
+    // Reject spoofed identity, role, or arbitrary room fields
+    expect(
+      workspaceJoinPayloadSchema.safeParse({
+        workspaceId,
+        room: 'workspace:other',
+      }).success,
+    ).toBe(false);
+    expect(
+      workspaceJoinPayloadSchema.safeParse({
+        workspaceId,
+        userId: '33333333-3333-4333-8333-333333333333',
+        role: 'OWNER',
+      }).success,
+    ).toBe(false);
+
+    expect(workspaceLeavePayloadSchema.safeParse({ workspaceId }).success).toBe(true);
+    expect(
+      workspaceLeavePayloadSchema.safeParse({ workspaceId, room: 'document:other' }).success,
+    ).toBe(false);
+
+    expect(
+      presenceStatusPayloadSchema.safeParse({ workspaceId, status: 'EDITING' }).success,
+    ).toBe(true);
+    expect(
+      presenceStatusPayloadSchema.safeParse({ workspaceId, status: 'VIEWING' }).success,
+    ).toBe(true);
+    expect(
+      presenceStatusPayloadSchema.safeParse({ workspaceId, status: 'ADMIN' }).success,
+    ).toBe(false);
+    expect(
+      presenceStatusPayloadSchema.safeParse({
+        workspaceId,
+        status: 'EDITING',
+        userId: '33333333-3333-4333-8333-333333333333',
+        name: 'Spoofed',
       }).success,
     ).toBe(false);
   });

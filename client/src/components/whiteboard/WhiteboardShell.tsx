@@ -10,10 +10,13 @@ import {
   RefreshCw,
   Undo2,
 } from 'lucide-react';
+import type { PresenceUserDTO } from '@synclayer/shared';
 import { Link } from 'react-router-dom';
 import { SyncLayerLogo } from '../brand/SyncLayerLogo';
+import { LivePresenceBadge } from './LivePresenceBadge';
 import { SyncStatusBadge } from './SyncStatusBadge';
 import type { SaveStatus } from './engine/autosaveQueue';
+import type { RealtimeConnectionState } from '../../services/socketService';
 
 interface WhiteboardShellProps {
   workspaceId: string;
@@ -35,6 +38,8 @@ interface WhiteboardShellProps {
   versionsOpen?: boolean;
   presentationMode?: boolean;
   presentButtonRef?: RefObject<HTMLButtonElement | null>;
+  connectionState?: RealtimeConnectionState;
+  onlineUsers?: PresenceUserDTO[];
   onToggleVersions?: () => void;
   onEnterPresentation?: () => void;
   onToggleComments: () => void;
@@ -67,6 +72,8 @@ export function WhiteboardShell({
   versionsOpen = false,
   presentationMode = false,
   presentButtonRef,
+  connectionState = 'disconnected',
+  onlineUsers = [],
   onToggleVersions,
   onEnterPresentation,
   onToggleComments,
@@ -220,6 +227,7 @@ export function WhiteboardShell({
             conflictCount={conflictCount}
             onRetry={onRetrySave}
           />
+          <LivePresenceBadge connectionState={connectionState} onlineUsers={onlineUsers} />
         </div>
         </header>
       )}

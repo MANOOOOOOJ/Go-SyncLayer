@@ -5,6 +5,7 @@ import { GuestOnlyRoute } from './components/auth/GuestOnlyRoute';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { Skeleton } from './components/ui';
 import { AuthProvider } from './context/AuthContext';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { LandingPage } from './pages/LandingPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
@@ -93,7 +94,8 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <AuthProvider>
-        <BrowserRouter>
+        <RealtimeProvider>
+          <BrowserRouter>
           <ScrollToHash />
           <Suspense fallback={<PageRouteFallback />}>
             <Routes>
@@ -182,7 +184,8 @@ export function App() {
               <Route path="*" element={<NotFoundPage />} />
             </Routes>
           </Suspense>
-        </BrowserRouter>
+          </BrowserRouter>
+        </RealtimeProvider>
       </AuthProvider>
     </MotionConfig>
   );

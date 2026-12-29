@@ -320,9 +320,18 @@ export const canvasOpsBatchSchema = z.object({
 
 // ---------- Socket Event Payloads ----------
 
-export const workspaceJoinPayloadSchema = z.object({
-  workspaceId: z.uuid(),
-});
+export const workspaceJoinPayloadSchema = z
+  .object({
+    workspaceId: z.uuid(),
+    documentId: z.uuid().optional(),
+  })
+  .strict();
+
+export const workspaceLeavePayloadSchema = z
+  .object({
+    workspaceId: z.uuid(),
+  })
+  .strict();
 
 export const canvasOpsPayloadSchema = z.object({
   documentId: z.uuid(),
@@ -348,10 +357,12 @@ export const strokePreviewPayloadSchema = z.object({
   strokeWidth: z.number().finite().min(1).max(48),
 });
 
-export const presenceStatusPayloadSchema = z.object({
-  workspaceId: z.uuid(),
-  status: z.enum(PRESENCE_STATUSES),
-});
+export const presenceStatusPayloadSchema = z
+  .object({
+    workspaceId: z.uuid(),
+    status: z.enum(PRESENCE_STATUSES),
+  })
+  .strict();
 
 // ---------- Board Comments & Reactions (Phase 6E.2) ----------
 

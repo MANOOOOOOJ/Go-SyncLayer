@@ -10,6 +10,10 @@ import {
   rotateRefreshToken,
   updateUserProfile,
 } from '../services/auth.service.js';
+import {
+  disconnectRevokedSessions,
+  disconnectRevokedUser,
+} from '../socket/realtimeBus.js';
 import { AppError } from '../utils/AppError.js';
 import {
   ACCESS_COOKIE_NAME,
@@ -86,7 +90,8 @@ export const logoutController: RequestHandler = async (req, res) => {
     }
   }
 
-  await revokeCurrentSession(rawRefresh, accessSessionId);
+  const revokedSessionIds = await revokeCurrentSession(rawRefresh, accessSessionId);
+  await disconnectRevokedSessions(revokedSessionIds, 'SESSION_REVOKED');
   clearAuthCookies(res);
 
   const body: ApiSuccess<{ loggedOut: true }> = {
@@ -101,6 +106,7 @@ export const logoutAllController: RequestHandler = async (req, res) => {
     throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
   }
   const revokedCount = await revokeAllUserSessions(req.auth.userId);
+  await disconnectRevokedUser(req.auth.userId, 'SESSION_REVOKED');
   clearAuthCookies(res);
 
   const body: ApiSuccess<{ revokedSessions: number }> = {
@@ -138,6 +144,7 @@ export const changePasswordController: RequestHandler = async (req, res) => {
     throw new AppError(401, 'UNAUTHORIZED', 'Authentication required.');
   }
   await changeUserPassword(req.auth.userId, req.body);
+  await disconnectRevokedUser(req.auth.userId, 'PASSWORD_CHANGED');
   clearAuthCookies(res);
 
   const body: ApiSuccess<{ passwordChanged: true; reauthRequired: true }> = {

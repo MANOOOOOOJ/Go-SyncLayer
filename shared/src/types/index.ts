@@ -465,6 +465,7 @@ export interface PresenceUserDTO {
   role: WorkspaceRole | 'GUEST';
   status: PresenceStatus;
   connectionCount: number;
+  activeDocumentIds?: string[];
   lastActiveAt: string;
 }
 
@@ -552,7 +553,7 @@ export interface CanvasOpsAck {
 
 export interface ClientToServerEvents {
   'workspace:join': (
-    payload: { workspaceId: string },
+    payload: { workspaceId: string; documentId?: string },
     ack: (res: JoinWorkspaceAck) => void,
   ) => void;
   'workspace:leave': (payload: { workspaceId: string }) => void;
@@ -597,6 +598,7 @@ export interface ServerToClientEvents {
   }) => void;
   'workspace:updated': (payload: WorkspaceSummaryDTO) => void;
   'notification:new': (payload: NotificationDTO) => void;
+  'session:revoked': (payload: { code: string; message: string }) => void;
   'error:event': (payload: { code: string; message: string; refEvent?: string }) => void;
 }
 
@@ -606,7 +608,10 @@ export interface InterServerEvents {
 
 export interface SocketData {
   userId: string;
+  sessionId: string;
+  sessionExpiresAt: number;
   userName: string;
   avatarUrl: string | null;
   joinedWorkspaces: Set<string>;
+  joinedDocuments: Map<string, string>;
 }
