@@ -5,7 +5,7 @@ import {
   type UserDTO,
   type WorkspaceSummaryDTO,
 } from '@synclayer/shared';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import * as authService from '../services/authService';
 import * as templateService from '../services/templateService';
@@ -86,6 +86,13 @@ const MOCK_TEMPLATES: TemplateDetailDTO[] = [
 ];
 
 describe('Dashboard & Navigation Shell (authenticated)', () => {
+  beforeAll(async () => {
+    await Promise.all([
+      import('../pages/DashboardPage'),
+      import('../pages/TemplatesPage'),
+    ]);
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(authService, 'fetchCurrentUser').mockResolvedValue(MOCK_USER);

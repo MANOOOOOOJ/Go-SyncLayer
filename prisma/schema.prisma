@@ -42,6 +42,7 @@ enum CanvasObjectType {
   ARROW
   TEXT
   STICKY
+  IMAGE
 }
 
 enum ActivityAction {
@@ -86,10 +87,15 @@ model User {
   ownedWorkspaces Workspace[]       @relation("WorkspaceOwner")
   memberships     WorkspaceMember[]
   sentInvitations Invitation[]      @relation("InvitationSender")
-  createdObjects  CanvasObject[]    @relation("ObjectCreator")
-  updatedObjects  CanvasObject[]    @relation("ObjectUpdater")
-  activityLogs    ActivityLog[]     @relation("ActivityActor")
-  notifications   Notification[]
+  createdObjects   CanvasObject[]    @relation("ObjectCreator")
+  updatedObjects   CanvasObject[]    @relation("ObjectUpdater")
+  authoredComments BoardComment[]    @relation("CommentAuthor")
+  resolvedComments BoardComment[]    @relation("CommentResolver")
+  commentReactions CommentReaction[]
+  uploadedAssets   WorkspaceAsset[]  @relation("AssetUploader")
+  createdVersions  BoardVersion[]    @relation("VersionCreator")
+  activityLogs     ActivityLog[]     @relation("ActivityActor")
+  notifications    Notification[]
 
   @@map("users")
 }
@@ -131,6 +137,7 @@ model Workspace {
   members      WorkspaceMember[]
   invitations  Invitation[]
   documents    CanvasDocument[]
+  assets       WorkspaceAsset[]
   activityLogs ActivityLog[]
 
   @@index([ownerId])
@@ -189,9 +196,37 @@ model CanvasDocument {
 
   workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   objects   CanvasObject[]
+  comments  BoardComment[]
+  versions  BoardVersion[]
 
   @@index([workspaceId])
   @@map("canvas_documents")
+}
+
+enum BoardVersionReason {
+  MANUAL
+  AUTO
+  PRE_RESTORE
+  RESTORE
+}
+
+model BoardVersion {
+  id           String             @id @default(uuid()) @db.Uuid
+  documentId   String             @map("document_id") @db.Uuid
+  createdById  String?            @map("created_by_id") @db.Uuid
+  revision     Int
+  label        String             @db.VarChar(120)
+  reason       BoardVersionReason
+  objectCount  Int                @map("object_count")
+  snapshotJson Json               @map("snapshot_json")
+  createdAt    DateTime           @default(now()) @map("created_at")
+
+  document  CanvasDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  createdBy User?          @relation("VersionCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([documentId, createdAt(sort: Desc)])
+  @@index([documentId, reason, createdAt(sort: Desc)])
+  @@map("board_versions")
 }
 
 model CanvasObject {
@@ -220,6 +255,68 @@ model CanvasObject {
   @@index([documentId, deletedAt, zIndex])
   @@index([documentId, revision])
   @@map("canvas_objects")
+}
+
+model WorkspaceAsset {
+  id           String   @id @default(uuid()) @db.Uuid
+  workspaceId  String   @map("workspace_id") @db.Uuid
+  uploadedById String?  @map("uploaded_by_id") @db.Uuid
+  storageKey   String   @unique @map("storage_key") @db.VarChar(255)
+  mimeType     String   @map("mime_type") @db.VarChar(64)
+  byteSize     Int      @map("byte_size")
+  width        Int
+  height       Int
+  originalName String   @map("original_name") @db.VarChar(255)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  workspace  Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  uploadedBy User?     @relation("AssetUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId])
+  @@map("workspace_assets")
+}
+
+model BoardComment {
+  id           String    @id @default(uuid()) @db.Uuid
+  documentId   String    @map("document_id") @db.Uuid
+  parentId     String?   @map("parent_id") @db.Uuid
+  /// Deliberately omits a hard FK so soft-deleting or removing a canvas object preserves discussion history.
+  objectId     String?   @map("object_id") @db.Uuid
+  authorId     String?   @map("author_id") @db.Uuid
+  body         String    @db.VarChar(1500)
+  anchorX      Float?    @map("anchor_x")
+  anchorY      Float?    @map("anchor_y")
+  resolvedAt   DateTime? @map("resolved_at")
+  resolvedById String?   @map("resolved_by_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  document   CanvasDocument    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  parent     BoardComment?     @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies    BoardComment[]    @relation("CommentReplies")
+  author     User?             @relation("CommentAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  resolvedBy User?             @relation("CommentResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  reactions  CommentReaction[]
+
+  @@index([documentId, resolvedAt, createdAt])
+  @@index([objectId])
+  @@index([parentId])
+  @@map("board_comments")
+}
+
+model CommentReaction {
+  id        String   @id @default(uuid()) @db.Uuid
+  commentId String   @map("comment_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  emoji     String   @db.VarChar(16)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  comment BoardComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user    User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([commentId, userId, emoji])
+  @@index([commentId])
+  @@map("comment_reactions")
 }
 
 model ActivityLog {

@@ -28,8 +28,51 @@ const envSchema = z
     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
     RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
     RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
+    R2_ACCOUNT_ID: z.string().optional().default(''),
+    R2_ACCESS_KEY_ID: z.string().optional().default(''),
+    R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
+    R2_BUCKET_NAME: z.string().optional().default(''),
+    R2_ENDPOINT: z.string().optional().default(''),
+    ASSET_MAX_CONCURRENT_UPLOADS: z.coerce.number().int().min(1).max(16).default(4),
   })
   .superRefine((data, ctx) => {
+    const r2Fields = [
+      ['R2_ACCOUNT_ID', data.R2_ACCOUNT_ID],
+      ['R2_ACCESS_KEY_ID', data.R2_ACCESS_KEY_ID],
+      ['R2_SECRET_ACCESS_KEY', data.R2_SECRET_ACCESS_KEY],
+      ['R2_BUCKET_NAME', data.R2_BUCKET_NAME],
+      ['R2_ENDPOINT', data.R2_ENDPOINT],
+    ] as const;
+    const populatedCount = r2Fields.filter(([, value]) => value.trim().length > 0).length;
+    if (populatedCount > 0 && populatedCount < r2Fields.length) {
+      for (const [key, value] of r2Fields) {
+        if (value.trim().length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message: `${key} is required when Cloudflare R2 storage is partially configured.`,
+          });
+        }
+      }
+    }
+    if (data.R2_ENDPOINT.trim().length > 0) {
+      try {
+        const parsedEndpoint = new URL(data.R2_ENDPOINT.trim());
+        if (parsedEndpoint.protocol !== 'https:') {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['R2_ENDPOINT'],
+            message: 'R2_ENDPOINT must use https://.',
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['R2_ENDPOINT'],
+          message: 'R2_ENDPOINT must be a valid https:// URL.',
+        });
+      }
+    }
     if (data.COOKIE_SAME_SITE === 'none' && !data.COOKIE_SECURE) {
       ctx.addIssue({
         code: 'custom',
@@ -89,4 +132,10 @@ export const env = {
   isDatabaseConfigured: raw.DATABASE_URL.trim().length > 0,
   isAuthConfigured:
     raw.JWT_ACCESS_SECRET.trim().length >= 32 && raw.JWT_REFRESH_SECRET.trim().length >= 32,
+  isR2Configured:
+    raw.R2_ACCOUNT_ID.trim().length > 0 &&
+    raw.R2_ACCESS_KEY_ID.trim().length > 0 &&
+    raw.R2_SECRET_ACCESS_KEY.trim().length > 0 &&
+    raw.R2_BUCKET_NAME.trim().length > 0 &&
+    raw.R2_ENDPOINT.trim().length > 0,
 } as const;

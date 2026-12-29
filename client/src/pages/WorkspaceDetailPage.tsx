@@ -355,12 +355,19 @@ export function WorkspaceDetailPage() {
                       </p>
                     </div>
                   </div>
-                  <Badge tone="lavender">Canvas · Phase 6</Badge>
+                  <ButtonLink
+                    to={`/workspaces/${workspace.id}/boards/${doc.id}`}
+                    variant={workspace.permissions.canWriteCanvas ? 'primary' : 'secondary'}
+                    size="sm"
+                  >
+                    {workspace.permissions.canWriteCanvas ? 'Open board' : 'Open read-only'}
+                  </ButtonLink>
                 </li>
               ))}
             </ul>
             <p className="mt-4 text-xs text-ink-muted">
-              The interactive Konva collaborative whiteboard opens here in Phases 6–7.
+              Open the board to inspect the viewport, pan, zoom, and toggle the dot grid. Drawing
+              tools arrive in Milestone 6C.
             </p>
           </Card>
 

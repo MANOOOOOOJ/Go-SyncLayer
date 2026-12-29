@@ -1,17 +1,32 @@
 import { describe, expect, it } from 'vitest';
 import {
+  COMMENT_REACTIONS,
   STARTER_TEMPLATES,
   TEMPLATE_BLUEPRINTS,
+  VERSION_LIMITS,
+  boardVersionSnapshotSchema,
   canvasObjectPropsSchema,
   canvasOpSchema,
+  canvasOpsBatchSchema,
   changePasswordSchema,
+  createCommentSchema,
+  createVersionSchema,
+  documentQuerySchema,
   exploreQuerySchema,
   hasWorkspacePermission,
+  imagePropsSchema,
   invitationTokenBodySchema,
+  listCommentsQuerySchema,
   listWorkspacesQuerySchema,
   registerSchema,
+  restoreVersionSchema,
+  toggleReactionSchema,
   transferOwnershipSchema,
+  updateCommentSchema,
+  updateDocumentSchema,
   updateProfileSchema,
+  validateCanvasObjectPropsByType,
+  versionParamSchema,
 } from '../index.js';
 
 describe('@synclayer/shared contracts', () => {
@@ -132,7 +147,326 @@ describe('@synclayer/shared contracts', () => {
       expect(blueprints!.length).toBeGreaterThan(0);
       for (const obj of blueprints!) {
         expect(canvasObjectPropsSchema.safeParse(obj.props).success).toBe(true);
+        expect(validateCanvasObjectPropsByType(obj.type, obj.props).success).toBe(true);
       }
     }
+  });
+
+  it('enforces per-type canvas props matching, batch caps, and document schemas (Phase 6A)', () => {
+    // Cross-type mismatch rejected: RECT cannot accept TEXT props
+    const mismatch = canvasOpSchema.safeParse({
+      kind: 'CREATE',
+      object: {
+        id: '11111111-1111-4111-8111-111111111111',
+        documentId: '22222222-2222-4222-8222-222222222222',
+        type: 'RECT',
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        rotation: 0,
+        zIndex: 1,
+        props: { text: 'oops', fill: '#111837', fontSize: 16 },
+        version: 1,
+        deletedAt: null,
+      },
+    });
+    expect(mismatch.success).toBe(false);
+
+    // Ensure STICKY textColor and 2-point FREEHAND opacity are never stripped by union order
+    const stickyCreate = canvasOpSchema.safeParse({
+      kind: 'CREATE',
+      object: {
+        id: '11111111-1111-4111-8111-111111111111',
+        documentId: '22222222-2222-4222-8222-222222222222',
+        type: 'STICKY',
+        x: 10,
+        y: 20,
+        width: 180,
+        height: 150,
+        rotation: 0,
+        zIndex: 1,
+        props: { text: 'Hello', fill: '#FCE7F3', textColor: '#111837', fontSize: 15 },
+        version: 1,
+        deletedAt: null,
+      },
+    });
+    expect(stickyCreate.success).toBe(true);
+    if (stickyCreate.success && stickyCreate.data.kind === 'CREATE') {
+      expect('textColor' in stickyCreate.data.object.props).toBe(true);
+    }
+    const stickyPatch = canvasObjectPropsSchema.safeParse({
+      text: 'Hello',
+      fill: '#FCE7F3',
+      textColor: '#111837',
+      fontSize: 15,
+    });
+    expect(stickyPatch.success).toBe(true);
+    if (stickyPatch.success) expect('textColor' in stickyPatch.data).toBe(true);
+
+    const shortFreehand = canvasObjectPropsSchema.safeParse({
+      stroke: '#111837',
+      strokeWidth: 2,
+      points: [0, 0, 10, 10],
+      opacity: 0.5,
+      groupId: '44444444-4444-4444-8444-444444444444',
+    });
+    expect(shortFreehand.success).toBe(true);
+    if (shortFreehand.success) {
+      expect('opacity' in shortFreehand.data).toBe(true);
+      expect(shortFreehand.data.groupId).toBe('44444444-4444-4444-8444-444444444444');
+    }
+
+    // groupId accepted on all 5 schemas and rejects non-UUID values (6E.1)
+    const grp = '44444444-4444-4444-8444-444444444444';
+    expect(
+      validateCanvasObjectPropsByType('ARROW', {
+        stroke: '#8B5CF6',
+        strokeWidth: 2,
+        points: [0, 0, 40, 40],
+        groupId: grp,
+      }).success,
+    ).toBe(true);
+    expect(
+      validateCanvasObjectPropsByType('RECT', {
+        stroke: '#111837',
+        fill: '#EDE9FE',
+        strokeWidth: 2,
+        groupId: 'not-a-uuid',
+      }).success,
+    ).toBe(false);
+    expect(
+      validateCanvasObjectPropsByType('STICKY', {
+        text: 'Grouped',
+        fill: '#FCE7F3',
+        textColor: '#111837',
+        fontSize: 15,
+        groupId: grp,
+      }).success,
+    ).toBe(true);
+
+    // ARROW requires exactly 4-coordinate connector tuple
+    expect(
+      validateCanvasObjectPropsByType('ARROW', {
+        stroke: '#8B5CF6',
+        strokeWidth: 2,
+        points: [0, 0, 10, 10, 20, 20],
+      }).success,
+    ).toBe(false);
+
+    // Document query & metadata update schemas
+    expect(documentQuerySchema.safeParse({ sinceRevision: '12' }).success).toBe(true);
+    expect(documentQuerySchema.safeParse({ sinceRevision: '-1' }).success).toBe(false);
+    expect(updateDocumentSchema.safeParse({ gridEnabled: false }).success).toBe(true);
+    expect(
+      updateDocumentSchema.safeParse({ viewport: { x: 0, y: 0, scale: 10 } }).success,
+    ).toBe(false);
+
+    // Batch schema caps at 100 ops
+    expect(
+      canvasOpsBatchSchema.safeParse({
+        clientBatchId: '33333333-3333-4333-8333-333333333333',
+        baseRevision: 0,
+        ops: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      canvasOpsBatchSchema.safeParse({
+        clientBatchId: '33333333-3333-4333-8333-333333333333',
+        baseRevision: 0,
+        ops: Array.from({ length: 101 }, () => ({
+          kind: 'DELETE' as const,
+          objectId: '11111111-1111-4111-8111-111111111111',
+          baseVersion: 1,
+        })),
+      }).success,
+    ).toBe(false);
+  });
+
+  it('enforces comment permissions, allowlisted reactions, and anchor validation (Phase 6E.2)', () => {
+    expect(hasWorkspacePermission('OWNER', 'comment:create')).toBe(true);
+    expect(hasWorkspacePermission('OWNER', 'comment:resolve')).toBe(true);
+    expect(hasWorkspacePermission('OWNER', 'comment:moderate')).toBe(true);
+    expect(hasWorkspacePermission('EDITOR', 'comment:create')).toBe(true);
+    expect(hasWorkspacePermission('EDITOR', 'comment:resolve')).toBe(true);
+    expect(hasWorkspacePermission('EDITOR', 'comment:moderate')).toBe(false);
+    expect(hasWorkspacePermission('VIEWER', 'comment:create')).toBe(true);
+    expect(hasWorkspacePermission('VIEWER', 'comment:resolve')).toBe(false);
+    expect(hasWorkspacePermission('VIEWER', 'comment:moderate')).toBe(false);
+    expect(hasWorkspacePermission('VIEWER', 'canvas:write')).toBe(false);
+    expect(hasWorkspacePermission(null, 'comment:create', 'PUBLIC')).toBe(false);
+
+    expect(createCommentSchema.safeParse({ body: '  Looks clean!  ' }).success).toBe(true);
+    expect(createCommentSchema.safeParse({ body: '   ' }).success).toBe(false);
+    expect(
+      createCommentSchema.safeParse({
+        body: 'Pinned note',
+        anchorX: 120,
+        anchorY: 240,
+      }).success,
+    ).toBe(true);
+    expect(
+      createCommentSchema.safeParse({
+        body: 'Missing anchorY',
+        anchorX: 120,
+      }).success,
+    ).toBe(false);
+    expect(
+      createCommentSchema.safeParse({
+        body: 'Reply with pin invalid',
+        parentId: '11111111-1111-4111-8111-111111111111',
+        anchorX: 10,
+        anchorY: 20,
+      }).success,
+    ).toBe(false);
+    expect(
+      createCommentSchema.safeParse({
+        body: 'Both object and pin invalid',
+        objectId: '22222222-2222-4222-8222-222222222222',
+        anchorX: 10,
+        anchorY: 20,
+      }).success,
+    ).toBe(false);
+
+    expect(updateCommentSchema.safeParse({ body: 'Updated text' }).success).toBe(true);
+    expect(listCommentsQuerySchema.safeParse({ filter: 'open' }).success).toBe(true);
+    expect(listCommentsQuerySchema.safeParse({ filter: 'invalid' }).success).toBe(false);
+
+    for (const emoji of COMMENT_REACTIONS) {
+      expect(toggleReactionSchema.safeParse({ emoji }).success).toBe(true);
+    }
+    expect(toggleReactionSchema.safeParse({ emoji: '🔥' }).success).toBe(false);
+  });
+
+  it('validates IMAGE props strictly and rejects base64 or oversized dimensions (Phase 6E.3)', () => {
+    const assetId = '55555555-5555-4555-8555-555555555555';
+    const groupId = '66666666-6666-4666-8666-666666666666';
+
+    expect(
+      imagePropsSchema.safeParse({
+        assetId,
+        naturalWidth: 1200,
+        naturalHeight: 800,
+        opacity: 0.9,
+        alt: 'Architecture diagram',
+        groupId,
+      }).success,
+    ).toBe(true);
+
+    // Reject extra fields (e.g. inline base64 data) via .strict()
+    expect(
+      imagePropsSchema.safeParse({
+        assetId,
+        naturalWidth: 100,
+        naturalHeight: 100,
+        dataUrl: 'data:image/png;base64,AAAA',
+      }).success,
+    ).toBe(false);
+
+    // Reject >4096 dimensions and non-UUID assetId
+    expect(
+      imagePropsSchema.safeParse({ assetId, naturalWidth: 5000, naturalHeight: 100 }).success,
+    ).toBe(false);
+    expect(
+      validateCanvasObjectPropsByType('IMAGE', {
+        assetId: 'not-a-uuid',
+        naturalWidth: 100,
+        naturalHeight: 100,
+      }).success,
+    ).toBe(false);
+
+    // Discriminated union CREATE op accepts IMAGE
+    expect(
+      canvasOpSchema.safeParse({
+        kind: 'CREATE',
+        object: {
+          id: '77777777-7777-4777-8777-777777777777',
+          documentId: '22222222-2222-4222-8222-222222222222',
+          type: 'IMAGE',
+          x: 40,
+          y: 80,
+          width: 300,
+          height: 200,
+          rotation: 0,
+          zIndex: 5,
+          props: { assetId, naturalWidth: 600, naturalHeight: 400, alt: 'Diagram' },
+          version: 1,
+          deletedAt: null,
+        },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('enforces member-only version permissions and snapshot validation (Phase 6E.5)', () => {
+    expect(VERSION_LIMITS.MAX_PER_DOCUMENT).toBe(50);
+    expect(VERSION_LIMITS.AUTO_INTERVAL_REVISIONS).toBe(25);
+    expect(hasWorkspacePermission('OWNER', 'version:read')).toBe(true);
+    expect(hasWorkspacePermission('EDITOR', 'version:read')).toBe(true);
+    expect(hasWorkspacePermission('VIEWER', 'version:read')).toBe(true);
+    // Signed-out visitors and non-members have NO version history access even on PUBLIC boards.
+    expect(hasWorkspacePermission(null, 'version:read', 'PUBLIC')).toBe(false);
+    expect(hasWorkspacePermission(null, 'version:read', 'PRIVATE')).toBe(false);
+
+    expect(createVersionSchema.safeParse({ label: '  Sprint 4 milestone  ' }).success).toBe(true);
+    expect(createVersionSchema.safeParse({ label: '   ' }).success).toBe(false);
+    expect(createVersionSchema.safeParse({ label: 'x'.repeat(121) }).success).toBe(false);
+
+    expect(restoreVersionSchema.safeParse({ expectedRevision: 0 }).success).toBe(true);
+    expect(restoreVersionSchema.safeParse({ expectedRevision: -1 }).success).toBe(false);
+    expect(
+      versionParamSchema.safeParse({
+        id: '11111111-1111-4111-8111-111111111111',
+        docId: '22222222-2222-4222-8222-222222222222',
+        versionId: '33333333-3333-4333-8333-333333333333',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      boardVersionSnapshotSchema.safeParse({
+        schemaVersion: 1,
+        gridEnabled: true,
+        objects: [
+          {
+            id: '44444444-4444-4444-8444-444444444444',
+            type: 'RECT',
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 80,
+            rotation: 0,
+            zIndex: 1,
+            props: { stroke: '#111837', fill: '#EDE9FE', strokeWidth: 2 },
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Rejects wrong schemaVersion or mismatched type <-> props inside stored snapshot.
+    expect(
+      boardVersionSnapshotSchema.safeParse({
+        schemaVersion: 2,
+        gridEnabled: true,
+        objects: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      boardVersionSnapshotSchema.safeParse({
+        schemaVersion: 1,
+        gridEnabled: true,
+        objects: [
+          {
+            id: '44444444-4444-4444-8444-444444444444',
+            type: 'IMAGE',
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            rotation: 0,
+            zIndex: 1,
+            props: { text: 'not an image' },
+          },
+        ],
+      }).success,
+    ).toBe(false);
   });
 });

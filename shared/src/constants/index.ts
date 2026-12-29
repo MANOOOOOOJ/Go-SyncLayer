@@ -18,8 +18,16 @@ export const CANVAS_OBJECT_TYPES = [
   'ARROW',
   'TEXT',
   'STICKY',
+  'IMAGE',
 ] as const;
 export type CanvasObjectType = (typeof CANVAS_OBJECT_TYPES)[number];
+
+export const IMAGE_LIMITS = {
+  MAX_BYTES: 5 * 1024 * 1024,
+  MAX_DIMENSION: 4096,
+  ALLOWED_MIME_TYPES: ['image/png', 'image/jpeg', 'image/webp'] as const,
+} as const;
+export type AllowedImageMimeType = (typeof IMAGE_LIMITS.ALLOWED_MIME_TYPES)[number];
 
 export const PRESENCE_STATUSES = ['EDITING', 'VIEWING'] as const;
 export type PresenceStatus = (typeof PRESENCE_STATUSES)[number];
@@ -34,6 +42,10 @@ export const WORKSPACE_PERMISSIONS = [
   'member:leave',
   'canvas:read',
   'canvas:write',
+  'version:read',
+  'comment:create',
+  'comment:resolve',
+  'comment:moderate',
   'cursor:emit',
 ] as const;
 export type WorkspacePermission = (typeof WORKSPACE_PERMISSIONS)[number];
@@ -48,6 +60,10 @@ const ROLE_PERMISSION_MATRIX: Record<WorkspaceRole, readonly WorkspacePermission
     'member:manage',
     'canvas:read',
     'canvas:write',
+    'version:read',
+    'comment:create',
+    'comment:resolve',
+    'comment:moderate',
     'cursor:emit',
   ],
   EDITOR: [
@@ -55,12 +71,17 @@ const ROLE_PERMISSION_MATRIX: Record<WorkspaceRole, readonly WorkspacePermission
     'member:leave',
     'canvas:read',
     'canvas:write',
+    'version:read',
+    'comment:create',
+    'comment:resolve',
     'cursor:emit',
   ],
   VIEWER: [
     'workspace:read',
     'member:leave',
     'canvas:read',
+    'version:read',
+    'comment:create',
     'cursor:emit',
   ],
 };
@@ -201,6 +222,24 @@ export const INVITE_LIMITS = {
   MAX_EXPIRY_HOURS: 720,
   DEFAULT_LINK_MAX_USES: 10,
   MAX_USES_CAP: 100,
+} as const;
+
+export const COMMENT_REACTIONS = ['👍', '❤️', '🎉', '🤔', '👀'] as const;
+export type CommentReactionEmoji = (typeof COMMENT_REACTIONS)[number];
+
+export const COMMENT_LIMITS = {
+  MAX_BODY_LENGTH: 1500,
+  MAX_LIST_LIMIT: 200,
+} as const;
+
+export const BOARD_VERSION_REASONS = ['MANUAL', 'AUTO', 'PRE_RESTORE', 'RESTORE'] as const;
+export type BoardVersionReason = (typeof BOARD_VERSION_REASONS)[number];
+
+export const VERSION_LIMITS = {
+  MAX_PER_DOCUMENT: 50,
+  AUTO_INTERVAL_REVISIONS: 25,
+  MAX_LABEL_LENGTH: 120,
+  MAX_SNAPSHOT_BYTES: 5 * 1024 * 1024,
 } as const;
 
 export function getWorkspaceRoom(workspaceId: string): string {

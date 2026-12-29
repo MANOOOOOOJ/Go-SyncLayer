@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
-import { useEffect, useId, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { cn } from '../../utils/cn';
 
 export interface ModalProps {
@@ -26,16 +26,24 @@ export function Modal({
 }: ModalProps) {
   const titleId = useId();
   const descId = useId();
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
       }
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      previousFocusRef.current?.focus();
+    };
   }, [open, onClose]);
 
   return (
@@ -67,10 +75,11 @@ export function Modal({
             )}
           >
             <button
+              ref={closeBtnRef}
               type="button"
               onClick={onClose}
               aria-label="Close dialog"
-              className="absolute top-4 right-4 inline-flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-nav-active/70 hover:text-ink-primary"
+              className="absolute top-4 right-4 inline-flex h-8 w-8 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-nav-active/70 hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-lavender"
             >
               <X className="h-4 w-4" />
             </button>

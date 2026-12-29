@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler } from 'express';
 import type { ApiErrorBody } from '@synclayer/shared';
+import multer from 'multer';
 import { ZodError } from 'zod';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/AppError.js';
@@ -16,6 +17,29 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
           path: issue.path.join('.'),
           message: issue.message,
         })),
+      },
+    };
+    res.status(400).json(body);
+    return;
+  }
+
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      const body: ApiErrorBody = {
+        ok: false,
+        error: {
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Image file exceeds the 5 MB upload limit.',
+        },
+      };
+      res.status(413).json(body);
+      return;
+    }
+    const body: ApiErrorBody = {
+      ok: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: err.message || 'Invalid multipart upload request.',
       },
     };
     res.status(400).json(body);

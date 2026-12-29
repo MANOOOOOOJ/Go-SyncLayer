@@ -1,12 +1,16 @@
 import { z } from 'zod';
 import {
-  CANVAS_OBJECT_TYPES,
+  COMMENT_LIMITS,
+  COMMENT_REACTIONS,
+  IMAGE_LIMITS,
   INVITATION_ROLES,
   PRESENCE_STATUSES,
   SYNC_LIMITS,
+  VERSION_LIMITS,
   WORKSPACE_COVER_KEYS,
   WORKSPACE_ROLES,
   WORKSPACE_VISIBILITIES,
+  type CanvasObjectType,
 } from '../constants/index.js';
 
 const hexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/, 'Invalid hex color');
@@ -153,6 +157,7 @@ export const freehandPropsSchema = z.object({
     .min(2)
     .max(SYNC_LIMITS.MAX_FREEHAND_POINTS * 2),
   opacity: z.number().min(0.05).max(1).optional(),
+  groupId: z.uuid().optional(),
 });
 
 export const shapePropsSchema = z.object({
@@ -161,6 +166,7 @@ export const shapePropsSchema = z.object({
   strokeWidth: z.number().finite().min(0).max(48),
   cornerRadius: z.number().finite().min(0).max(200).optional(),
   opacity: z.number().min(0.05).max(1).optional(),
+  groupId: z.uuid().optional(),
 });
 
 export const connectorPropsSchema = z.object({
@@ -169,6 +175,7 @@ export const connectorPropsSchema = z.object({
   points: z.tuple([finiteCoordSchema, finiteCoordSchema, finiteCoordSchema, finiteCoordSchema]),
   pointerLength: z.number().finite().min(4).max(60).optional(),
   pointerWidth: z.number().finite().min(4).max(60).optional(),
+  groupId: z.uuid().optional(),
 });
 
 export const textPropsSchema = z.object({
@@ -177,6 +184,7 @@ export const textPropsSchema = z.object({
   fontSize: z.number().finite().min(8).max(144),
   fontFamily: z.string().max(64).optional(),
   align: z.enum(['left', 'center', 'right']).optional(),
+  groupId: z.uuid().optional(),
 });
 
 export const stickyPropsSchema = z.object({
@@ -184,30 +192,94 @@ export const stickyPropsSchema = z.object({
   fill: hexColorSchema,
   textColor: hexColorSchema,
   fontSize: z.number().finite().min(10).max(48),
+  groupId: z.uuid().optional(),
 });
 
+// Strict schema guarantees zero base64 blobs or unexpected keys inside IMAGE propsJson.
+export const imagePropsSchema = z
+  .object({
+    assetId: z.uuid(),
+    naturalWidth: z.number().finite().int().min(1).max(IMAGE_LIMITS.MAX_DIMENSION),
+    naturalHeight: z.number().finite().int().min(1).max(IMAGE_LIMITS.MAX_DIMENSION),
+    opacity: z.number().min(0.05).max(1).optional(),
+    alt: z.string().max(500).optional(),
+    groupId: z.uuid().optional(),
+  })
+  .strict();
+
+// Ordered most-specific first; strict connector & image branches prevent stripping fields
+// on 2-point FREEHAND strokes while keeping `pointerLength`/`pointerWidth` on connectors.
 export const canvasObjectPropsSchema = z.union([
-  freehandPropsSchema,
-  shapePropsSchema,
-  connectorPropsSchema,
-  textPropsSchema,
+  imagePropsSchema,
   stickyPropsSchema,
+  textPropsSchema,
+  shapePropsSchema,
+  connectorPropsSchema.strict(),
+  freehandPropsSchema,
 ]);
 
-export const canvasObjectCreateSchema = z.object({
+export const canvasObjectPropsSchemaByType: Record<CanvasObjectType, z.ZodType> = {
+  FREEHAND: freehandPropsSchema,
+  RECT: shapePropsSchema,
+  CIRCLE: shapePropsSchema,
+  LINE: connectorPropsSchema,
+  ARROW: connectorPropsSchema,
+  TEXT: textPropsSchema,
+  STICKY: stickyPropsSchema,
+  IMAGE: imagePropsSchema,
+};
+
+export function validateCanvasObjectPropsByType(
+  type: CanvasObjectType,
+  props: unknown,
+) {
+  return canvasObjectPropsSchemaByType[type].safeParse(props);
+}
+
+export const canvasViewportSchema = z.object({
+  x: finiteCoordSchema,
+  y: finiteCoordSchema,
+  scale: z.number().finite().min(0.1).max(4),
+});
+
+export const documentParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  docId: z.uuid('Invalid document ID'),
+});
+
+export const documentQuerySchema = z.object({
+  sinceRevision: z.coerce.number().int().min(0).max(1_000_000_000).optional(),
+});
+
+export const updateDocumentSchema = z.object({
+  title: z.string().trim().min(1, 'Board title cannot be empty').max(120).optional(),
+  gridEnabled: z.boolean().optional(),
+  viewport: canvasViewportSchema.nullable().optional(),
+});
+
+const baseCanvasObjectCreateFields = {
   id: z.uuid(),
   documentId: z.uuid(),
-  type: z.enum(CANVAS_OBJECT_TYPES),
   x: finiteCoordSchema,
   y: finiteCoordSchema,
   width: finiteSizeSchema,
   height: finiteSizeSchema,
   rotation: z.number().finite().min(-360).max(360).default(0),
   zIndex: z.number().int().min(-100000).max(1000000),
-  props: canvasObjectPropsSchema,
   version: z.number().int().min(1).default(1),
   deletedAt: z.iso.datetime().nullable().default(null),
-});
+};
+
+export const canvasObjectCreateSchema = z.discriminatedUnion('type', [
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('FREEHAND'), props: freehandPropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('RECT'), props: shapePropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('CIRCLE'), props: shapePropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('LINE'), props: connectorPropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('ARROW'), props: connectorPropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('TEXT'), props: textPropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('STICKY'), props: stickyPropsSchema }),
+  z.object({ ...baseCanvasObjectCreateFields, type: z.literal('IMAGE'), props: imagePropsSchema }),
+]);
 
 export const canvasOpSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -239,6 +311,12 @@ export const canvasOpSchema = z.discriminatedUnion('kind', [
     baseVersion: z.number().int().min(1),
   }),
 ]);
+
+export const canvasOpsBatchSchema = z.object({
+  clientBatchId: z.uuid('Invalid clientBatchId'),
+  baseRevision: z.number().int().min(0),
+  ops: z.array(canvasOpSchema).min(1).max(SYNC_LIMITS.MAX_OPS_PER_BATCH),
+});
 
 // ---------- Socket Event Payloads ----------
 
@@ -273,4 +351,135 @@ export const strokePreviewPayloadSchema = z.object({
 export const presenceStatusPayloadSchema = z.object({
   workspaceId: z.uuid(),
   status: z.enum(PRESENCE_STATUSES),
+});
+
+// ---------- Board Comments & Reactions (Phase 6E.2) ----------
+
+export const commentParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  docId: z.uuid('Invalid document ID'),
+  commentId: z.uuid('Invalid comment ID'),
+});
+
+export const commentReactionParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  docId: z.uuid('Invalid document ID'),
+  commentId: z.uuid('Invalid comment ID'),
+  emoji: z.string().min(1).max(32),
+});
+
+export const listCommentsQuerySchema = z.object({
+  filter: z.enum(['all', 'open', 'resolved']).default('all'),
+});
+
+export const createCommentSchema = z
+  .object({
+    body: z
+      .string()
+      .trim()
+      .min(1, 'Comment cannot be empty')
+      .max(COMMENT_LIMITS.MAX_BODY_LENGTH, `Comment must be ${COMMENT_LIMITS.MAX_BODY_LENGTH} characters or fewer`),
+    parentId: z.uuid('Invalid parent comment ID').optional(),
+    objectId: z.uuid('Invalid object ID').optional(),
+    anchorX: finiteCoordSchema.optional(),
+    anchorY: finiteCoordSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasX = data.anchorX !== undefined;
+    const hasY = data.anchorY !== undefined;
+    if (hasX !== hasY) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [hasX ? 'anchorY' : 'anchorX'],
+        message: 'Both anchorX and anchorY are required for pinned comments',
+      });
+    }
+    if (data.parentId && (data.objectId || hasX || hasY)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['parentId'],
+        message: 'Replies cannot attach to an object or canvas pin coordinate',
+      });
+    }
+    if (data.objectId && (hasX || hasY)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['anchorX'],
+        message: 'Choose either an object link or a pinned coordinate, not both',
+      });
+    }
+  });
+
+export const updateCommentSchema = z.object({
+  body: z
+    .string()
+    .trim()
+    .min(1, 'Comment cannot be empty')
+    .max(COMMENT_LIMITS.MAX_BODY_LENGTH, `Comment must be ${COMMENT_LIMITS.MAX_BODY_LENGTH} characters or fewer`),
+});
+
+export const resolveCommentSchema = z.object({
+  resolved: z.boolean(),
+});
+
+export const toggleReactionSchema = z.object({
+  emoji: z.enum(COMMENT_REACTIONS),
+});
+
+// ---------- Workspace Image Assets (Phase 6E.3) ----------
+
+export const assetParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  assetId: z.uuid('Invalid asset ID'),
+});
+
+// ---------- Board Version History (Phase 6E.5) ----------
+
+export const versionParamSchema = z.object({
+  id: z.uuid('Invalid workspace ID'),
+  docId: z.uuid('Invalid document ID'),
+  versionId: z.uuid('Invalid version ID'),
+});
+
+export const createVersionSchema = z.object({
+  label: z
+    .string()
+    .trim()
+    .min(1, 'Version label cannot be empty')
+    .max(
+      VERSION_LIMITS.MAX_LABEL_LENGTH,
+      `Version label must be ${VERSION_LIMITS.MAX_LABEL_LENGTH} characters or fewer`,
+    ),
+});
+
+export const restoreVersionSchema = z.object({
+  expectedRevision: z.number().int().min(0).max(1_000_000_000),
+  skipMissingImages: z.boolean().default(false),
+});
+
+const baseVersionObjectFields = {
+  id: z.uuid(),
+  x: finiteCoordSchema,
+  y: finiteCoordSchema,
+  width: finiteSizeSchema,
+  height: finiteSizeSchema,
+  rotation: z.number().finite().min(-360).max(360),
+  zIndex: z.number().int().min(-100000).max(1000000),
+};
+
+export const boardVersionObjectSnapshotSchema = z.discriminatedUnion('type', [
+  z.object({ ...baseVersionObjectFields, type: z.literal('FREEHAND'), props: freehandPropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('RECT'), props: shapePropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('CIRCLE'), props: shapePropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('LINE'), props: connectorPropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('ARROW'), props: connectorPropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('TEXT'), props: textPropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('STICKY'), props: stickyPropsSchema }),
+  z.object({ ...baseVersionObjectFields, type: z.literal('IMAGE'), props: imagePropsSchema }),
+]);
+
+export const boardVersionSnapshotSchema = z.object({
+  schemaVersion: z.literal(1),
+  gridEnabled: z.boolean(),
+  objects: z.array(boardVersionObjectSnapshotSchema),
 });

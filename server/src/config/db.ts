@@ -8,6 +8,26 @@ let pool: pg.Pool | null = null;
 let client: PrismaClient | null = null;
 
 /**
+ * Preserves current `pg@8` full TLS verification explicitly when `sslmode=require` is set
+ * without `uselibpqcompat`, avoiding the deprecation warning without weakening SSL.
+ */
+function resolvePoolConnectionString(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.searchParams.get('sslmode') === 'require' &&
+      !parsed.searchParams.has('uselibpqcompat')
+    ) {
+      parsed.searchParams.set('sslmode', 'verify-full');
+      return parsed.toString();
+    }
+  } catch {
+    // Non-URL connection strings pass through unchanged.
+  }
+  return rawUrl;
+}
+
+/**
  * Lazily initializes the Prisma 7 client with the required PostgreSQL driver adapter.
  * Keeps Phase 1 startup healthy even before a local/managed database URL is configured.
  */
@@ -18,7 +38,7 @@ export function getPrismaClient(): PrismaClient {
 
   if (!client) {
     pool = new pg.Pool({
-      connectionString: env.DATABASE_URL,
+      connectionString: resolvePoolConnectionString(env.DATABASE_URL),
       max: 10,
       idleTimeoutMillis: 20_000,
       connectionTimeoutMillis: 30_000,

@@ -14,8 +14,10 @@ import {
 import { getPrismaClient } from '../config/db.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { assertWorkspaceNotArchived } from '../middleware/workspaceAuth.js';
+import { getAssetStorage } from '../storage/assetStorage.js';
 import { AppError } from '../utils/AppError.js';
 import { createWorkspaceSlug } from '../utils/slug.js';
+import { cleanupStorageKeysBestEffort } from './asset.service.js';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 } as const;
 
@@ -463,7 +465,25 @@ export async function updateWorkspace(
 
 export async function deleteWorkspace(workspaceId: string): Promise<void> {
   const db = getPrismaClient();
+  const storage = getAssetStorage();
+
+  // Only sweep `workspace_assets` when storage is configured so deployments running prior to
+  // the pending 6E.3 migration never fail on workspace deletion.
+  let keysToDelete: string[] = [];
+  if (storage) {
+    const assets = await db.workspaceAsset.findMany({
+      where: { workspaceId },
+      select: { storageKey: true },
+    });
+    keysToDelete = assets.map((a) => a.storageKey);
+  }
+
+  // Delete DB first so a failed DB delete never drops live R2 objects.
   await db.workspace.delete({ where: { id: workspaceId } });
+
+  if (storage && keysToDelete.length > 0) {
+    await cleanupStorageKeysBestEffort(workspaceId, keysToDelete, storage);
+  }
 }
 
 /**

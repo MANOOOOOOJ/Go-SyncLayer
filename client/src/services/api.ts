@@ -31,7 +31,7 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
   onSessionExpired = handler;
 }
 
-async function runSingleFlightRefresh(): Promise<boolean> {
+export async function runSingleFlightRefresh(): Promise<boolean> {
   if (!inFlightRefresh) {
     inFlightRefresh = (async () => {
       try {

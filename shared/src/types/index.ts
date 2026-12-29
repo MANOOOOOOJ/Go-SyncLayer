@@ -1,5 +1,8 @@
 import type {
+  AllowedImageMimeType,
+  BoardVersionReason,
   CanvasObjectType,
+  CommentReactionEmoji,
   InvitationRole,
   PlanTier,
   PresenceStatus,
@@ -182,6 +185,7 @@ export interface FreehandProps {
   strokeWidth: number;
   points: number[]; // flattened [x1, y1, x2, y2, ...]
   opacity?: number;
+  groupId?: string;
 }
 
 export interface ShapeProps {
@@ -190,6 +194,7 @@ export interface ShapeProps {
   strokeWidth: number;
   cornerRadius?: number;
   opacity?: number;
+  groupId?: string;
 }
 
 export interface ConnectorProps {
@@ -198,6 +203,7 @@ export interface ConnectorProps {
   points: [number, number, number, number];
   pointerLength?: number;
   pointerWidth?: number;
+  groupId?: string;
 }
 
 export interface TextProps {
@@ -206,6 +212,7 @@ export interface TextProps {
   fontSize: number;
   fontFamily?: string;
   align?: 'left' | 'center' | 'right';
+  groupId?: string;
 }
 
 export interface StickyProps {
@@ -213,6 +220,16 @@ export interface StickyProps {
   fill: string;
   textColor: string;
   fontSize: number;
+  groupId?: string;
+}
+
+export interface ImageProps {
+  assetId: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  opacity?: number;
+  alt?: string;
+  groupId?: string;
 }
 
 export type CanvasObjectProps =
@@ -220,7 +237,20 @@ export type CanvasObjectProps =
   | ShapeProps
   | ConnectorProps
   | TextProps
-  | StickyProps;
+  | StickyProps
+  | ImageProps;
+
+export interface WorkspaceAssetDTO {
+  id: string;
+  workspaceId: string;
+  mimeType: AllowedImageMimeType;
+  byteSize: number;
+  width: number;
+  height: number;
+  originalName: string;
+  url: string;
+  createdAt: string;
+}
 
 export interface CanvasObjectDTO {
   id: string;
@@ -238,6 +268,7 @@ export interface CanvasObjectDTO {
   createdById: string | null;
   updatedById: string | null;
   deletedAt: string | null;
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -255,6 +286,52 @@ export interface CanvasDocumentDTO {
   viewport: CanvasViewport | null;
   revision: number;
   updatedAt: string;
+}
+
+export type CanvasOpRejectReason =
+  | 'VERSION_CONFLICT'
+  | 'NOT_FOUND'
+  | 'INVALID_OP'
+  | 'TYPE_MISMATCH'
+  | 'ID_CONFLICT'
+  | 'DOCUMENT_MISMATCH'
+  | 'ASSET_NOT_FOUND';
+
+export interface CanvasOpRejectionDTO {
+  objectId: string;
+  reason: CanvasOpRejectReason;
+  message: string;
+  serverObject?: CanvasObjectDTO;
+}
+
+export interface DocumentSnapshotDTO {
+  document: CanvasDocumentDTO;
+  /** Active non-deleted objects on full load, or delta rows (including tombstones) when sinceRevision is set. */
+  objects: CanvasObjectDTO[];
+  isDelta: boolean;
+  sinceRevision: number | null;
+  workspace: {
+    id: string;
+    name: string;
+    visibility: WorkspaceVisibility;
+    isArchived: boolean;
+    myRole: WorkspaceRole | null;
+    canWrite: boolean;
+  };
+}
+
+export interface ApplyCanvasOpsRequestDTO {
+  clientBatchId: string;
+  baseRevision: number;
+  ops: CanvasOp[];
+}
+
+export interface ApplyCanvasOpsResponseDTO {
+  clientBatchId: string;
+  documentRevision: number;
+  appliedObjects: CanvasObjectDTO[];
+  rejected: CanvasOpRejectionDTO[];
+  replayed: boolean;
 }
 
 export type CanvasOp =
@@ -280,6 +357,103 @@ export type CanvasOp =
       objectId: string;
       baseVersion: number;
     };
+
+// ---------- Board Comments & Reactions (Phase 6E.2) ----------
+
+export interface CommentReactionSummaryDTO {
+  emoji: CommentReactionEmoji;
+  count: number;
+  reactedByMe: boolean;
+}
+
+export interface BoardCommentDTO {
+  id: string;
+  documentId: string;
+  parentId: string | null;
+  objectId: string | null;
+  anchorX: number | null;
+  anchorY: number | null;
+  body: string;
+  author: PublicUserDTO | null;
+  resolvedAt: string | null;
+  resolvedBy: PublicUserDTO | null;
+  reactions: CommentReactionSummaryDTO[];
+  replies?: BoardCommentDTO[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BoardCommentsListDTO {
+  comments: BoardCommentDTO[];
+  openCount: number;
+  resolvedCount: number;
+  totalThreads: number;
+  permissions: {
+    canComment: boolean;
+    canResolve: boolean;
+    canModerate: boolean;
+  };
+}
+
+export interface CommentReactionsUpdatedDTO {
+  commentId: string;
+  reactions: CommentReactionSummaryDTO[];
+}
+
+// ---------- Board Version History (Phase 6E.5) ----------
+
+export interface BoardVersionObjectSnapshot {
+  id: string;
+  type: CanvasObjectType;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  zIndex: number;
+  props: CanvasObjectProps;
+}
+
+export interface BoardVersionSnapshotDTO {
+  schemaVersion: 1;
+  gridEnabled: boolean;
+  objects: BoardVersionObjectSnapshot[];
+}
+
+export interface BoardVersionSummaryDTO {
+  id: string;
+  documentId: string;
+  revision: number;
+  label: string;
+  reason: BoardVersionReason;
+  objectCount: number;
+  createdBy: PublicUserDTO | null;
+  createdAt: string;
+}
+
+export interface BoardVersionsListDTO {
+  versions: BoardVersionSummaryDTO[];
+  maxPerDocument: number;
+  autoIntervalRevisions: number;
+  currentRevision: number;
+}
+
+export interface BoardVersionDetailDTO {
+  version: BoardVersionSummaryDTO;
+  snapshot: BoardVersionSnapshotDTO;
+  currentRevision: number;
+  missingAssetIds: string[];
+  storageConfigured: boolean;
+}
+
+export interface RestoreBoardVersionResponseDTO {
+  restoredVersion: BoardVersionSummaryDTO | null;
+  preRestoreVersion: BoardVersionSummaryDTO | null;
+  document: CanvasDocumentDTO;
+  objects: CanvasObjectDTO[];
+  skippedMissingImageIds: string[];
+  noOp: boolean;
+}
 
 // ---------- Presence & Cursors ----------
 

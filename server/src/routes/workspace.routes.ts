@@ -31,6 +31,8 @@ import { optionalAuth, requireAuth } from '../middleware/auth.js';
 import { inviteRateLimiter } from '../middleware/rateLimiter.js';
 import { validateBody, validateParams, validateQuery } from '../middleware/validate.js';
 import { requireWorkspacePermission } from '../middleware/workspaceAuth.js';
+import { createDocumentRouter } from './document.routes.js';
+import { createAssetRouter } from './asset.routes.js';
 
 export function createWorkspaceRouter(): Router {
   const router = Router();
@@ -124,6 +126,12 @@ export function createWorkspaceRouter(): Router {
     requireWorkspacePermission('member:invite'),
     revokeInvitationController,
   );
+
+  // Canvas documents & transactional ops (Phase 6A)
+  router.use('/:id/documents', createDocumentRouter());
+
+  // Private workspace image assets (Phase 6E.3)
+  router.use('/:id/assets', createAssetRouter());
 
   return router;
 }

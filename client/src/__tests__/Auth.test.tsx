@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { UserDTO } from '@synclayer/shared';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { getSafeNextPath } from '../components/auth/ProtectedRoute';
 import { ApiClientError } from '../services/api';
@@ -19,6 +19,14 @@ const USER: UserDTO = {
 };
 
 describe('Phase 4 Frontend Authentication & Route Guards', () => {
+  beforeAll(async () => {
+    await Promise.all([
+      import('../pages/DashboardPage'),
+      import('../pages/LoginPage'),
+      import('../pages/SettingsPage'),
+    ]);
+  });
+
   it('sanitizes redirect next paths to block open redirects', () => {
     expect(getSafeNextPath('/dashboard')).toBe('/dashboard');
     expect(getSafeNextPath('https://evil.example')).toBe('/dashboard');

@@ -1,9 +1,13 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import * as authService from '../services/authService';
 
 describe('Landing Page & Public Routing', () => {
+  beforeAll(async () => {
+    await import('../pages/SignupPage');
+  });
+
   beforeEach(() => {
     vi.spyOn(authService, 'fetchCurrentUser').mockRejectedValue(new Error('Unauthenticated'));
   });

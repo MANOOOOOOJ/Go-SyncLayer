@@ -10,7 +10,7 @@ import {
   type WorkspaceMemberDTO,
   type WorkspaceSummaryDTO,
 } from '@synclayer/shared';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { WorkspaceCard } from '../components/dashboard/WorkspaceCard';
 import { MemoryRouter } from 'react-router-dom';
@@ -148,6 +148,17 @@ const ALL_TEMPLATES: TemplateDetailDTO[] = STARTER_TEMPLATES.map((meta) => {
 });
 
 describe('Phase 5 Workspaces, Templates, Invitations & Explore', () => {
+  beforeAll(async () => {
+    await Promise.all([
+      import('../pages/DashboardPage'),
+      import('../pages/WorkspaceDetailPage'),
+      import('../pages/TemplatesPage'),
+      import('../pages/InviteAcceptPage'),
+      import('../pages/ExplorePage'),
+      import('../pages/LoginPage'),
+    ]);
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     sessionStorage.clear();
@@ -249,10 +260,14 @@ describe('Phase 5 Workspaces, Templates, Invitations & Explore', () => {
     expect(screen.getByRole('tab', { name: 'Overview' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Members (2)' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Invitations (1)' })).toBeInTheDocument();
-    expect(screen.getByText('Canvas · Phase 6')).toBeInTheDocument();
+    const openBoardLink = screen.getByRole('link', { name: 'Open board' });
+    expect(openBoardLink).toHaveAttribute(
+      'href',
+      `/workspaces/${WS_ID}/boards/dddddddd-dddd-4ddd-8ddd-dddddddddddd`,
+    );
 
     fireEvent.click(screen.getByRole('tab', { name: 'Invitations (1)' }));
-    expect(screen.getByRole('heading', { name: 'Create invitation' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Create invitation' })).toBeInTheDocument();
 
     // Regression test: creating an invite must keep the once-only /invite#token=... link rendered after refresh
     const createInviteSpy = vi
@@ -305,13 +320,12 @@ describe('Phase 5 Workspaces, Templates, Invitations & Explore', () => {
     window.history.pushState({}, '', '/templates');
     render(<App />);
 
-    await waitFor(() => {
-      expect(screen.getByText('7 Starter Blueprints')).toBeInTheDocument();
-    });
+    // Wait for fetchTemplates() to resolve (badge displays "7 Starter Blueprints" even while loading).
+    expect(await screen.findByRole('heading', { name: 'Flowchart' })).toBeInTheDocument();
 
     const filterGroup = screen.getByRole('group', { name: 'Filter templates by category' });
     fireEvent.click(within(filterGroup).getByRole('button', { name: 'Engineering' }));
-    expect(screen.getByRole('heading', { name: 'Flowchart' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Flowchart' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Brainstorming Board' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
