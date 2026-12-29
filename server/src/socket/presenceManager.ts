@@ -334,6 +334,40 @@ export class PresenceManager {
     return this.socketToWorkspaces.get(socketId)?.size ?? 0;
   }
 
+  /**
+   * Returns authoritative server-side identity, role, color, and live write eligibility
+   * for a socket currently joined to `workspaceId`. Used by Phase 7B cursors & previews.
+   */
+  getSocketAccess(
+    workspaceId: string,
+    socketId: string,
+  ): {
+    userId: string;
+    name: string;
+    avatarUrl: string | null;
+    color: string;
+    role: WorkspaceRole | 'GUEST';
+    canWrite: boolean;
+    isArchived: boolean;
+    documentId: string | null;
+  } | null {
+    const userId = this.socketToWorkspaces.get(socketId)?.get(workspaceId);
+    if (!userId) return null;
+    const state = this.workspaces.get(workspaceId)?.get(userId);
+    const entry = state?.connections.get(socketId);
+    if (!state || !entry) return null;
+    return {
+      userId: state.userId,
+      name: state.name,
+      avatarUrl: state.avatarUrl,
+      color: state.color,
+      role: state.role,
+      canWrite: state.canWrite,
+      isArchived: state.isArchived,
+      documentId: entry.documentId,
+    };
+  }
+
   getActiveWorkspaceCount(): number {
     return this.workspaces.size;
   }

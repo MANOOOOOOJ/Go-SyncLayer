@@ -3,6 +3,7 @@ import type {
   CanvasOp,
   ConnectorProps,
   FreehandProps,
+  TransformPreviewItem,
 } from '@synclayer/shared';
 import type Konva from 'konva';
 import { useEffect, useRef } from 'react';
@@ -15,6 +16,7 @@ interface CanvasTransformerProps {
   objectsByIdRef: React.MutableRefObject<Record<string, CanvasObjectDTO>>;
   active: boolean;
   onCommitTransformOps: (ops: CanvasOp[]) => void;
+  onTransformPreview?: (phase: 'start' | 'update' | 'end', items: TransformPreviewItem[]) => void;
 }
 
 /**
@@ -28,6 +30,7 @@ export function CanvasTransformer({
   objectsByIdRef,
   active,
   onCommitTransformOps,
+  onTransformPreview,
 }: CanvasTransformerProps) {
   const transformerRef = useRef<Konva.Transformer | null>(null);
 
@@ -49,9 +52,34 @@ export function CanvasTransformer({
     tr.getLayer()?.batchDraw();
   }, [selectedIds, nodesMapRef, active]);
 
+  const collectPreviewItems = (): TransformPreviewItem[] => {
+    const tr = transformerRef.current;
+    if (!tr) return [];
+    const items: TransformPreviewItem[] = [];
+    for (const node of tr.nodes().slice(0, 50)) {
+      const id = node.id();
+      const obj = objectsByIdRef.current[id];
+      if (!obj) continue;
+      const sx = Math.min(Math.max(Math.abs(node.scaleX()), 0.05), 50);
+      const sy = Math.min(Math.max(Math.abs(node.scaleY()), 0.05), 50);
+      const rawRot = Math.round((((node.rotation() % 360) + 360) % 360) * 10) / 10;
+      const rotation = rawRot > 180 ? rawRot - 360 : rawRot;
+      items.push({
+        objectId: id,
+        x: Math.round(node.x() * 10) / 10,
+        y: Math.round(node.y() * 10) / 10,
+        ...(obj.width > 0 ? { width: Math.round(Math.max(1, obj.width * sx) * 10) / 10 } : {}),
+        ...(obj.height > 0 ? { height: Math.round(Math.max(1, obj.height * sy) * 10) / 10 } : {}),
+        rotation,
+      });
+    }
+    return items;
+  };
+
   const handleTransformEnd = () => {
     const tr = transformerRef.current;
     if (!tr) return;
+    onTransformPreview?.('end', []);
     const ops: CanvasOp[] = [];
 
     for (const node of tr.nodes()) {
@@ -137,6 +165,14 @@ export function CanvasTransformer({
             ? ['top-left', 'top-right', 'bottom-left', 'bottom-right']
             : undefined
         }
+        onTransformStart={() => {
+          const items = collectPreviewItems();
+          if (items.length > 0) onTransformPreview?.('start', items);
+        }}
+        onTransform={() => {
+          const items = collectPreviewItems();
+          if (items.length > 0) onTransformPreview?.('update', items);
+        }}
         onTransformEnd={handleTransformEnd}
         boundBoxFunc={(oldBox, newBox) => {
           if (Math.abs(newBox.width) < 12 || Math.abs(newBox.height) < 12) {

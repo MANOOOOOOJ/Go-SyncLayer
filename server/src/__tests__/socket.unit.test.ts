@@ -182,5 +182,42 @@ describe('Phase 7A socket auth utilities & PresenceManager (unit)', () => {
     const remaining = pm.clearWorkspace(ws);
     expect(remaining.sort()).toEqual(['s-ed', 's-vw']);
     expect(pm.getActiveWorkspaceCount()).toBe(0);
+    expect(pm.getSocketAccess(ws, 's-ed')).toBeNull();
+  });
+
+  it('exposes authoritative getSocketAccess metadata and updates it live on role/archive changes', () => {
+    const pm = new PresenceManager();
+    const ws = '11111111-1111-4111-8111-111111111111';
+    const doc = '55555555-5555-4555-8555-555555555555';
+    const user = '22222222-2222-4222-8222-222222222222';
+
+    pm.join({
+      workspaceId: ws,
+      socketId: 's-1',
+      userId: user,
+      name: 'Dana',
+      avatarUrl: null,
+      role: 'EDITOR',
+      canWrite: true,
+      isArchived: false,
+      documentId: doc,
+      status: 'EDITING',
+    });
+
+    expect(pm.getSocketAccess(ws, 's-1')).toMatchObject({
+      userId: user,
+      name: 'Dana',
+      role: 'EDITOR',
+      canWrite: true,
+      isArchived: false,
+      documentId: doc,
+    });
+
+    pm.updateRole(ws, user, 'VIEWER', false);
+    expect(pm.getSocketAccess(ws, 's-1')?.canWrite).toBe(false);
+    expect(pm.getSocketAccess(ws, 's-1')?.role).toBe('VIEWER');
+
+    pm.leave(ws, 's-1');
+    expect(pm.getSocketAccess(ws, 's-1')).toBeNull();
   });
 });

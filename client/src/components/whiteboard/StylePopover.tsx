@@ -26,6 +26,7 @@ interface StylePopoverProps {
   canUngroup: boolean;
   hasClipboard: boolean;
   canComment?: boolean;
+  shiftForDrawer?: boolean;
   stylePrefs: StylePrefs;
   onChangeStyle: (patch: Partial<StylePrefs>) => void;
   onChangeImageAlt?: (alt: string) => void;
@@ -61,6 +62,7 @@ export function StylePopover({
   canUngroup,
   hasClipboard,
   canComment = false,
+  shiftForDrawer = false,
   stylePrefs,
   onChangeStyle,
   onChangeImageAlt,
@@ -100,7 +102,10 @@ export function StylePopover({
     <div
       role="toolbar"
       aria-label="Style and selection controls"
-      className="fixed top-[68px] left-1/2 z-20 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-border-subtle bg-surface/94 px-3 py-2 shadow-soft backdrop-blur-md"
+      className={cn(
+        'fixed top-[68px] left-1/2 z-20 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-border-subtle bg-surface/94 px-3 py-2 shadow-soft backdrop-blur-md transition-[left,max-width] duration-200',
+        shiftForDrawer && 'sm:left-[calc(50%-180px)] sm:max-w-[calc(100vw-384px)]',
+      )}
     >
       {selectedCount > 0 && (
         <span className="rounded-full bg-nav-active px-2 py-0.5 text-[11px] font-bold text-accent-violet tabular-nums">

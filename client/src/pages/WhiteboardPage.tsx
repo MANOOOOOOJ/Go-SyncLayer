@@ -10,28 +10,41 @@ import {
   type DocumentSnapshotDTO,
   type ImageProps,
   type StickyProps,
+  type StrokePreviewPayload,
   type TextProps,
+  type TransformPreviewPayload,
 } from '@synclayer/shared';
 import { ArrowLeft, ImagePlus, Loader2, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { Badge, Button, ButtonLink, Card, Skeleton } from '../components/ui';
 import { CommentPinsOverlay } from '../components/whiteboard/CommentPinsOverlay';
-import {
-  CommentsDrawer,
-  type PendingCommentTarget,
-} from '../components/whiteboard/CommentsDrawer';
-import { ExportModal } from '../components/whiteboard/ExportModal';
+import type { PendingCommentTarget } from '../components/whiteboard/CommentsDrawer';
 import { InlineTextEditor } from '../components/whiteboard/InlineTextEditor';
 import { KeyboardShortcutsModal } from '../components/whiteboard/KeyboardShortcutsModal';
 import { PresentationBar } from '../components/whiteboard/PresentationBar';
 import { StylePopover } from '../components/whiteboard/StylePopover';
-import { VersionHistoryDrawer } from '../components/whiteboard/VersionHistoryDrawer';
-import { VersionPreviewOverlay } from '../components/whiteboard/VersionPreviewOverlay';
 import { ViewportControls } from '../components/whiteboard/ViewportControls';
 import { WhiteboardCanvas } from '../components/whiteboard/WhiteboardCanvas';
 import { WhiteboardShell } from '../components/whiteboard/WhiteboardShell';
 import { WhiteboardToolbar } from '../components/whiteboard/WhiteboardToolbar';
+
+const CommentsDrawer = lazy(() =>
+  import('../components/whiteboard/CommentsDrawer').then((m) => ({ default: m.CommentsDrawer })),
+);
+const ExportModal = lazy(() =>
+  import('../components/whiteboard/ExportModal').then((m) => ({ default: m.ExportModal })),
+);
+const VersionHistoryDrawer = lazy(() =>
+  import('../components/whiteboard/VersionHistoryDrawer').then((m) => ({
+    default: m.VersionHistoryDrawer,
+  })),
+);
+const VersionPreviewOverlay = lazy(() =>
+  import('../components/whiteboard/VersionPreviewOverlay').then((m) => ({
+    default: m.VersionPreviewOverlay,
+  })),
+);
 import {
   AutosaveQueue,
   type QueueSnapshot,
@@ -43,6 +56,7 @@ import {
   getActiveObjects,
   getNextZIndex,
 } from '../components/whiteboard/engine/documentReducer';
+import { EphemeralStore } from '../components/whiteboard/engine/ephemeralStore';
 import { getObjectBounds, screenToWorld } from '../components/whiteboard/engine/geometry';
 import {
   buildGroupOps,
@@ -142,8 +156,29 @@ export function WhiteboardPage() {
     getWorkspacePresence,
     subscribeMemberChanged,
     subscribeWorkspaceUpdated,
+    emitCursorMove,
+    emitStrokePreview,
+    emitTransformPreview,
+    subscribeCursorUpdate,
+    subscribeCursorRemove,
+    subscribeStrokePreview,
+    subscribeTransformPreview,
+    subscribePreviewClear,
   } = useRealtime();
   const currentUserId = user?.id ?? null;
+
+  // Phase 7B: isolated imperative store outside docState (zero full-board redraws).
+  const ephemeralStoreRef = useRef<EphemeralStore | null>(null);
+  const ephemeralStore = useMemo(() => new EphemeralStore(), [documentId]);
+  ephemeralStoreRef.current = ephemeralStore;
+  useEffect(() => {
+    return () => {
+      ephemeralStore.dispose();
+      if (ephemeralStoreRef.current === ephemeralStore) {
+        ephemeralStoreRef.current = null;
+      }
+    };
+  }, [ephemeralStore]);
 
   const stageSize = useStageSize();
 
@@ -318,6 +353,7 @@ export function WhiteboardPage() {
           revision: response.documentRevision,
           versionUpdates: result.rebaseVersions,
         });
+        ephemeralStoreRef.current?.reconcileObjects(result.objectsToApply.map((o) => o.id));
 
         if (result.supersededObjectIds.length > 0) {
           setHistoryState((prev) => markObjectsSuperseded(prev, result.supersededObjectIds));
@@ -787,6 +823,7 @@ export function WhiteboardPage() {
         revision: delta.document.revision,
         protectedIds,
       });
+      ephemeralStoreRef.current?.reconcileObjects(delta.objects.map((o) => o.id));
       setGridEnabled(delta.document.gridEnabled);
       setSnapshot((prev) =>
         prev
@@ -883,6 +920,94 @@ export function WhiteboardPage() {
     handleSyncLatest,
     announce,
   ]);
+
+  // Phase 7B: subscribe ephemeral cursor/stroke/transform broadcasts (strict doc isolation).
+  const myRole = snapshot?.workspace.myRole ?? null;
+  const canEmitCursor =
+    isAuthenticated &&
+    connectionState === 'connected' &&
+    !presenting &&
+    loadedDocumentId !== null &&
+    myRole !== null;
+  const canEmitEditingPreview = canEmitCursor && canWrite && !loadedIsArchived;
+
+  useEffect(() => {
+    if (!loadedDocumentId || connectionState !== 'connected' || presenting) {
+      ephemeralStore.clearAll();
+      return;
+    }
+
+    const unsubCursor = subscribeCursorUpdate((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      ephemeralStore.applyCursorUpdate(payload);
+    });
+    const unsubCursorRemove = subscribeCursorRemove((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      ephemeralStore.applyCursorRemove(payload);
+    });
+    const unsubStroke = subscribeStrokePreview((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      ephemeralStore.applyStrokePreview(payload);
+    });
+    const unsubTransform = subscribeTransformPreview((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      ephemeralStore.applyTransformPreview(payload);
+    });
+    const unsubClear = subscribePreviewClear((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      ephemeralStore.applyPreviewClear(payload);
+    });
+
+    const pruneTimer = setInterval(() => {
+      if (ephemeralStore.hasEntries()) {
+        ephemeralStore.pruneStale();
+      }
+    }, 2_000);
+
+    return () => {
+      clearInterval(pruneTimer);
+      unsubCursor();
+      unsubCursorRemove();
+      unsubStroke();
+      unsubTransform();
+      unsubClear();
+      ephemeralStore.clearAll();
+    };
+  }, [
+    loadedDocumentId,
+    connectionState,
+    presenting,
+    ephemeralStore,
+    subscribeCursorUpdate,
+    subscribeCursorRemove,
+    subscribeStrokePreview,
+    subscribeTransformPreview,
+    subscribePreviewClear,
+  ]);
+
+  const handleEmitCursor = useCallback(
+    (payload: { x: number; y: number; tool: string; isDrawing: boolean }) => {
+      if (!canEmitCursor || !loadedDocumentId) return;
+      emitCursorMove({ documentId: loadedDocumentId, ...payload });
+    },
+    [canEmitCursor, loadedDocumentId, emitCursorMove],
+  );
+
+  const handleEmitStrokePreview = useCallback(
+    (payload: Omit<StrokePreviewPayload, 'documentId'>) => {
+      if (!canEmitEditingPreview || !loadedDocumentId) return;
+      emitStrokePreview({ documentId: loadedDocumentId, ...payload });
+    },
+    [canEmitEditingPreview, loadedDocumentId, emitStrokePreview],
+  );
+
+  const handleEmitTransformPreview = useCallback(
+    (payload: Omit<TransformPreviewPayload, 'documentId'>) => {
+      if (!canEmitEditingPreview || !loadedDocumentId) return;
+      emitTransformPreview({ documentId: loadedDocumentId, ...payload });
+    },
+    [canEmitEditingPreview, loadedDocumentId, emitTransformPreview],
+  );
 
   useEffect(() => {
     if (!snapshot || stageSize.width <= 0 || stageSize.height <= 0) return;
@@ -1824,6 +1949,10 @@ export function WhiteboardPage() {
                 }
               : handleViewportChange
           }
+          ephemeralStore={presenting ? null : ephemeralStore}
+          onEmitCursor={canEmitCursor ? handleEmitCursor : undefined}
+          onEmitStrokePreview={canEmitEditingPreview ? handleEmitStrokePreview : undefined}
+          onEmitTransformPreview={canEmitEditingPreview ? handleEmitTransformPreview : undefined}
         />
 
         {presenting && (
@@ -1992,6 +2121,7 @@ export function WhiteboardPage() {
               canUngroup={groupInfo.canUngroup}
               hasClipboard={hasClipboard}
               canComment={effectiveCanComment}
+              shiftForDrawer={!presenting && (commentsOpen || versionsOpen)}
               stylePrefs={stylePrefs}
               onChangeStyle={handleChangeStyle}
               onChangeImageAlt={handleChangeImageAlt}
@@ -2027,58 +2157,62 @@ export function WhiteboardPage() {
           onToggleGrid={handleToggleGrid}
         />
 
-        {!presenting && (
-          <CommentsDrawer
-          open={commentsOpen}
-          comments={filteredComments}
-          objectsById={docState.objectsById}
-          filter={commentsFilter}
-          openCount={openCommentCount}
-          resolvedCount={resolvedCommentCount}
-          loading={commentsLoading}
-          error={commentsError}
-          canComment={effectiveCanComment}
-          canResolve={!snapshot.workspace.isArchived && commentPerms.canResolve}
-          canModerate={!snapshot.workspace.isArchived && commentPerms.canModerate}
-          isArchived={snapshot.workspace.isArchived}
-          currentUserId={currentUserId}
-          activeCommentId={activeCommentId}
-          selectedSingleObject={selectedSingleObject}
-          pendingTarget={pendingCommentTarget}
-          onClose={() => {
-            setCommentsOpen(false);
-            setPinModeActive(false);
-          }}
-          onChangeFilter={setCommentsFilter}
-          onChangeTarget={setPendingCommentTarget}
-          onStartPinMode={() => {
-            setPinModeActive(true);
-            if (stageSize.width < 640) setCommentsOpen(false);
-          }}
-          onFocusComment={handleFocusComment}
-          onCreateComment={handleCreateComment}
-          onUpdateComment={handleUpdateComment}
-          onDeleteComment={handleDeleteComment}
-          onResolveComment={handleResolveComment}
-          onToggleReaction={handleToggleReaction}
-        />
+        {!presenting && commentsOpen && (
+          <Suspense fallback={null}>
+            <CommentsDrawer
+              open={commentsOpen}
+              comments={filteredComments}
+              objectsById={docState.objectsById}
+              filter={commentsFilter}
+              openCount={openCommentCount}
+              resolvedCount={resolvedCommentCount}
+              loading={commentsLoading}
+              error={commentsError}
+              canComment={effectiveCanComment}
+              canResolve={!snapshot.workspace.isArchived && commentPerms.canResolve}
+              canModerate={!snapshot.workspace.isArchived && commentPerms.canModerate}
+              isArchived={snapshot.workspace.isArchived}
+              currentUserId={currentUserId}
+              activeCommentId={activeCommentId}
+              selectedSingleObject={selectedSingleObject}
+              pendingTarget={pendingCommentTarget}
+              onClose={() => {
+                setCommentsOpen(false);
+                setPinModeActive(false);
+              }}
+              onChangeFilter={setCommentsFilter}
+              onChangeTarget={setPendingCommentTarget}
+              onStartPinMode={() => {
+                setPinModeActive(true);
+                if (stageSize.width < 640) setCommentsOpen(false);
+              }}
+              onFocusComment={handleFocusComment}
+              onCreateComment={handleCreateComment}
+              onUpdateComment={handleUpdateComment}
+              onDeleteComment={handleDeleteComment}
+              onResolveComment={handleResolveComment}
+              onToggleReaction={handleToggleReaction}
+            />
+          </Suspense>
         )}
 
-        {!presenting && (
-          <ExportModal
-          open={exportOpen}
-          workspaceId={snapshot.workspace.id}
-          boardTitle={snapshot.document.title}
-          objects={activeObjects}
-          comments={comments}
-          defaultGridEnabled={gridEnabled}
-          onClose={() => setExportOpen(false)}
-          onExportSuccess={(res) => {
-            const msg = `Exported ${res.filename}`;
-            setNotice(msg);
-            announce(msg);
-          }}
-        />
+        {!presenting && exportOpen && (
+          <Suspense fallback={null}>
+            <ExportModal
+              open={exportOpen}
+              workspaceId={snapshot.workspace.id}
+              boardTitle={snapshot.document.title}
+              objects={activeObjects}
+              comments={comments}
+              defaultGridEnabled={gridEnabled}
+              onClose={() => setExportOpen(false)}
+              onExportSuccess={(res) => {
+                const msg = `Exported ${res.filename}`;
+                setNotice(msg);
+                announce(msg);
+              }}
+            />
+          </Suspense>
         )}
 
         {!presenting && (
@@ -2088,39 +2222,43 @@ export function WhiteboardPage() {
           />
         )}
 
-        {!presenting && canReadVersions && (
-          <VersionHistoryDrawer
-            open={versionsOpen}
-            versions={versions}
-            currentRevision={docState.revision}
-            maxPerDocument={versionsMeta.maxPerDocument}
-            autoIntervalRevisions={versionsMeta.autoIntervalRevisions}
-            loading={versionsLoading}
-            error={versionsError}
-            canWrite={canWrite}
-            isArchived={snapshot.workspace.isArchived}
-            activePreviewId={previewVersionId}
-            onClose={() => setVersionsOpen(false)}
-            onCreateVersion={handleCreateManualVersion}
-            onPreviewVersion={(id) => void handleOpenVersionPreview(id)}
-          />
+        {!presenting && canReadVersions && versionsOpen && (
+          <Suspense fallback={null}>
+            <VersionHistoryDrawer
+              open={versionsOpen}
+              versions={versions}
+              currentRevision={docState.revision}
+              maxPerDocument={versionsMeta.maxPerDocument}
+              autoIntervalRevisions={versionsMeta.autoIntervalRevisions}
+              loading={versionsLoading}
+              error={versionsError}
+              canWrite={canWrite}
+              isArchived={snapshot.workspace.isArchived}
+              activePreviewId={previewVersionId}
+              onClose={() => setVersionsOpen(false)}
+              onCreateVersion={handleCreateManualVersion}
+              onPreviewVersion={(id) => void handleOpenVersionPreview(id)}
+            />
+          </Suspense>
         )}
 
         {!presenting && canReadVersions && previewVersionId && (
-          <VersionPreviewOverlay
-            workspaceId={snapshot.workspace.id}
-            documentId={snapshot.document.id}
-            detail={previewDetail}
-            loading={previewLoading}
-            error={previewError}
-            currentRevision={docState.revision}
-            canWrite={canWrite}
-            isArchived={snapshot.workspace.isArchived}
-            hasUnsavedEdits={queueSnapshot.hasUnsaved}
-            onClose={handleCloseVersionPreview}
-            onRestore={handleRestoreVersion}
-            onSyncLatest={handleSyncLatest}
-          />
+          <Suspense fallback={null}>
+            <VersionPreviewOverlay
+              workspaceId={snapshot.workspace.id}
+              documentId={snapshot.document.id}
+              detail={previewDetail}
+              loading={previewLoading}
+              error={previewError}
+              currentRevision={docState.revision}
+              canWrite={canWrite}
+              isArchived={snapshot.workspace.isArchived}
+              hasUnsavedEdits={queueSnapshot.hasUnsaved}
+              onClose={handleCloseVersionPreview}
+              onRestore={handleRestoreVersion}
+              onSyncLatest={handleSyncLatest}
+            />
+          </Suspense>
         )}
       </div>
     </WhiteboardShell>

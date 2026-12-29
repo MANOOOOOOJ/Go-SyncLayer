@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
-import type { PresenceUserDTO, UserDTO } from '@synclayer/shared';
+import type { JoinWorkspaceAck, PresenceUserDTO, UserDTO } from '@synclayer/shared';
+import { StrictMode, useEffect } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LivePresenceBadge } from '../components/whiteboard/LivePresenceBadge';
 import { AuthProvider } from '../context/AuthContext';
@@ -212,5 +213,168 @@ describe('Phase 7A client RealtimeContext & LivePresenceBadge', () => {
     expect(freshService.getLastError()).toContain('Chunk load failed');
     freshService.disconnect();
     vi.doUnmock('socket.io-client');
+  });
+
+  it('hydrates LivePresenceBadge reliably across StrictMode remounts, late mounts, reconnects, and stale join acks without duplicate listeners', async () => {
+    vi.spyOn(authService, 'fetchCurrentUser').mockResolvedValue(USER);
+
+    const presenceHandlers = new Set<
+      (payload: { workspaceId: string; onlineUsers: PresenceUserDTO[] }) => void
+    >();
+    const stateListeners = new Set<(state: RealtimeConnectionState, err: string | null) => void>();
+    let currentState: RealtimeConnectionState = 'disconnected';
+    const pendingJoins: Array<(ack: JoinWorkspaceAck) => void> = [];
+
+    const setFakeState = (next: RealtimeConnectionState) => {
+      currentState = next;
+      for (const l of stateListeners) l(next, null);
+    };
+
+    const userPresence: PresenceUserDTO = {
+      userId: USER.id,
+      name: USER.name,
+      avatarUrl: null,
+      color: '#8B5CF6',
+      role: 'OWNER',
+      status: 'EDITING',
+      connectionCount: 1,
+      activeDocumentIds: [DOC_ID],
+      lastActiveAt: new Date().toISOString(),
+    };
+
+    vi.spyOn(socketService, 'getState').mockImplementation(() => currentState);
+    vi.spyOn(socketService, 'getLastError').mockReturnValue(null);
+    vi.spyOn(socketService, 'subscribeState').mockImplementation((listener) => {
+      stateListeners.add(listener);
+      listener(currentState, null);
+      return () => {
+        stateListeners.delete(listener);
+      };
+    });
+    vi.spyOn(socketService, 'setAuthInvalidatedHandler').mockImplementation(() => {});
+    vi.spyOn(socketService, 'on').mockImplementation((event, handler) => {
+      if (event === 'presence:update') {
+        presenceHandlers.add(handler as (payload: { workspaceId: string; onlineUsers: PresenceUserDTO[] }) => void);
+      }
+    });
+    vi.spyOn(socketService, 'off').mockImplementation((event, handler) => {
+      if (event === 'presence:update') {
+        presenceHandlers.delete(handler as (payload: { workspaceId: string; onlineUsers: PresenceUserDTO[] }) => void);
+      }
+    });
+    vi.spyOn(socketService, 'connect').mockImplementation(() => {
+      setFakeState('connected');
+    });
+    vi.spyOn(socketService, 'disconnect').mockImplementation(() => {
+      setFakeState('disconnected');
+    });
+    const joinSpy = vi.spyOn(socketService, 'joinWorkspace').mockImplementation(
+      () =>
+        new Promise<JoinWorkspaceAck>((resolve) => {
+          pendingJoins.push(resolve);
+        }),
+    );
+    const leaveSpy = vi.spyOn(socketService, 'leaveWorkspace').mockImplementation(() => {});
+
+    function BoardPresenceProbe() {
+      const rt = useRealtime();
+      const users = rt.getWorkspacePresence(WS_ID);
+      useEffect(() => {
+        if (rt.connectionState !== 'connected') return;
+        void rt.joinWorkspace(WS_ID, DOC_ID);
+        return () => {
+          rt.leaveWorkspace(WS_ID);
+        };
+      }, [rt.connectionState, rt.joinWorkspace, rt.leaveWorkspace]);
+      return <LivePresenceBadge connectionState={rt.connectionState} onlineUsers={users} />;
+    }
+
+    const { rerender } = render(
+      <StrictMode>
+        <AuthProvider>
+          <RealtimeProvider enabled>
+            <BoardPresenceProbe />
+          </RealtimeProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+
+    // Wait for StrictMode mount/cleanup/remount to stabilize connected with zero duplicate listeners
+    await waitFor(() => {
+      expect(joinSpy).toHaveBeenCalled();
+    });
+    expect(presenceHandlers.size).toBe(1);
+
+    // Stale join ack #1 resolves AFTER StrictMode leave -> must NOT hydrate ghost state alone
+    const firstAck = pendingJoins[0]!;
+    const latestAck = pendingJoins[pendingJoins.length - 1]!;
+    if (pendingJoins.length > 1) {
+      act(() => {
+        firstAck({ ok: true, onlineUsers: [{ ...userPresence, name: 'Stale Ghost' }] });
+      });
+      expect(screen.queryByTitle(/Stale Ghost/)).not.toBeInTheDocument();
+    }
+
+    // Active latest join ack populates initial presence reliably without waiting for presence:update
+    act(() => {
+      latestAck({ ok: true, onlineUsers: [userPresence] });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('group', { name: '1 online' })).toHaveAttribute(
+        'title',
+        'Alice Builder (OWNER, editing)',
+      );
+    });
+
+    // Late-mounting sibling consumer sees already-connected state and hydrated presence immediately
+    function LateBadge() {
+      const rt = useRealtime();
+      return (
+        <div data-testid="late-badge">
+          <LivePresenceBadge
+            connectionState={rt.connectionState}
+            onlineUsers={rt.getWorkspacePresence(WS_ID)}
+          />
+        </div>
+      );
+    }
+    rerender(
+      <StrictMode>
+        <AuthProvider>
+          <RealtimeProvider enabled>
+            <BoardPresenceProbe />
+            <LateBadge />
+          </RealtimeProvider>
+        </AuthProvider>
+      </StrictMode>,
+    );
+    expect(screen.getByTestId('late-badge')).toHaveTextContent('AB1');
+
+    // Reconnect triggers workspace rejoin and repopulates badge cleanly
+    const joinsBeforeReconnect = joinSpy.mock.calls.length;
+    act(() => {
+      setFakeState('reconnecting');
+    });
+    act(() => {
+      setFakeState('connected');
+    });
+    await waitFor(() => {
+      expect(joinSpy.mock.calls.length).toBeGreaterThan(joinsBeforeReconnect);
+    });
+    const reconnectAck = pendingJoins[pendingJoins.length - 1]!;
+    act(() => {
+      reconnectAck({
+        ok: true,
+        onlineUsers: [{ ...userPresence, connectionCount: 2 }],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole('group', { name: '1 online' })[0]).toHaveAttribute(
+        'title',
+        'Alice Builder (OWNER, editing · 2 tabs)',
+      );
+    });
+    expect(leaveSpy).toHaveBeenCalled();
+    expect(presenceHandlers.size).toBe(1);
   });
 });

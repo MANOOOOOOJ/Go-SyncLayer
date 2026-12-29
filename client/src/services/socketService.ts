@@ -3,6 +3,8 @@ import type {
   JoinWorkspaceAck,
   PresenceStatus,
   ServerToClientEvents,
+  StrokePreviewPayload,
+  TransformPreviewPayload,
 } from '@synclayer/shared';
 import type { Socket } from 'socket.io-client';
 import { runSingleFlightRefresh } from './api';
@@ -258,6 +260,27 @@ class SocketService {
   setPresenceStatus(workspaceId: string, status: PresenceStatus): void {
     if (!this.socket || !this.socket.connected) return;
     this.socket.emit('presence:status', { workspaceId, status });
+  }
+
+  emitCursorMove(payload: {
+    documentId: string;
+    x: number;
+    y: number;
+    tool: string;
+    isDrawing: boolean;
+  }): void {
+    if (!this.socket || !this.socket.connected) return;
+    this.socket.emit('cursor:move', payload);
+  }
+
+  emitStrokePreview(payload: StrokePreviewPayload): void {
+    if (!this.socket || !this.socket.connected) return;
+    this.socket.emit('canvas:stroke_preview', payload);
+  }
+
+  emitTransformPreview(payload: TransformPreviewPayload): void {
+    if (!this.socket || !this.socket.connected) return;
+    this.socket.emit('canvas:transform_preview', payload);
   }
 
   on<E extends keyof ServerToClientEvents>(event: E, handler: ServerToClientEvents[E]): void {

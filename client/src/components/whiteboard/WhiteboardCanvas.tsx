@@ -1,7 +1,11 @@
-import type {
-  CanvasObjectDTO,
-  CanvasOp,
-  CanvasViewport,
+import {
+  SYNC_LIMITS,
+  type CanvasObjectDTO,
+  type CanvasOp,
+  type CanvasViewport,
+  type StrokePreviewPayload,
+  type TransformPreviewItem,
+  type TransformPreviewPayload,
 } from '@synclayer/shared';
 import type Konva from 'konva';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -10,6 +14,9 @@ import { ActivePreviewLayer } from './ActivePreviewLayer';
 import { CanvasObjectNode } from './CanvasObjectNode';
 import { CanvasTransformer } from './CanvasTransformer';
 import { DotGridLayer } from './DotGridLayer';
+import { RemoteCursorsOverlay } from './RemoteCursorsOverlay';
+import { RemotePreviewsLayer } from './RemotePreviewsLayer';
+import type { EphemeralStore } from './engine/ephemeralStore';
 import {
   constrainLineEndpoint,
   constrainSquareRect,
@@ -24,6 +31,7 @@ import {
   expandSelectionWithGroups,
   toggleSelectionWithGroups,
 } from './engine/grouping';
+import { createThrottledEmitter } from './engine/throttle';
 import type { ActivePreview, StylePrefs, ToolType } from './engine/types';
 import {
   getVisibleWorldRect,
@@ -52,6 +60,10 @@ interface WhiteboardCanvasProps {
   onStartTextEdit: (objectId: string) => void;
   onAfterPlaceShape: () => void;
   onViewportChange: (next: CanvasViewport, commit: boolean) => void;
+  ephemeralStore?: EphemeralStore | null;
+  onEmitCursor?: (payload: { x: number; y: number; tool: string; isDrawing: boolean }) => void;
+  onEmitStrokePreview?: (payload: Omit<StrokePreviewPayload, 'documentId'>) => void;
+  onEmitTransformPreview?: (payload: Omit<TransformPreviewPayload, 'documentId'>) => void;
 }
 
 interface PinchState {
@@ -62,6 +74,7 @@ interface PinchState {
 
 interface DrawSession {
   tool: ToolType;
+  strokeId: string;
   startWorldX: number;
   startWorldY: number;
   freehandPoints: number[];
@@ -89,6 +102,19 @@ function makeUuid(): string {
       });
 }
 
+function toSafePreviewPoints(points: number[]): number[] {
+  const maxCoords = SYNC_LIMITS.MAX_FREEHAND_POINTS * 2;
+  let candidate = points;
+  if (candidate.length > maxCoords) {
+    candidate = simplifyPointsRDP(candidate, 1.8);
+  }
+  if (candidate.length > maxCoords) {
+    candidate = candidate.slice(candidate.length - maxCoords);
+  }
+  const evenLen = candidate.length - (candidate.length % 2);
+  return candidate.slice(0, evenLen).map((n) => Math.round(n * 10) / 10);
+}
+
 export function WhiteboardCanvas({
   workspaceId,
   documentId,
@@ -110,6 +136,10 @@ export function WhiteboardCanvas({
   onStartTextEdit,
   onAfterPlaceShape,
   onViewportChange,
+  ephemeralStore = null,
+  onEmitCursor,
+  onEmitStrokePreview,
+  onEmitTransformPreview,
 }: WhiteboardCanvasProps) {
   const stageRef = useRef<Konva.Stage | null>(null);
   const nodesMapRef = useRef<Map<string, Konva.Node>>(new Map());
@@ -127,14 +157,107 @@ export function WhiteboardCanvas({
   const latestViewportRef = useRef<CanvasViewport>(viewport);
   latestViewportRef.current = viewport;
 
+  const strokeSeqRef = useRef(0);
+  const transformSeqRef = useRef(0);
+  const activeStrokeMetaRef = useRef<{
+    strokeId: string;
+    tool: 'FREEHAND' | 'RECT' | 'CIRCLE' | 'LINE' | 'ARROW';
+    stroke: string;
+    strokeWidth: number;
+  } | null>(null);
+  const hasActiveTransformRef = useRef(false);
+
+  const onEmitCursorRef = useRef(onEmitCursor);
+  onEmitCursorRef.current = onEmitCursor;
+  const onEmitStrokeRef = useRef(onEmitStrokePreview);
+  onEmitStrokeRef.current = onEmitStrokePreview;
+  const onEmitTransformRef = useRef(onEmitTransformPreview);
+  onEmitTransformRef.current = onEmitTransformPreview;
+
+  const cursorThrottle = useMemo(
+    () =>
+      createThrottledEmitter<{ x: number; y: number; tool: string; isDrawing: boolean }>(
+        (payload) => onEmitCursorRef.current?.(payload),
+        SYNC_LIMITS.CURSOR_THROTTLE_MS,
+      ),
+    [],
+  );
+  const strokeThrottle = useMemo(
+    () =>
+      createThrottledEmitter<Omit<StrokePreviewPayload, 'documentId'>>(
+        (payload) => onEmitStrokeRef.current?.(payload),
+        SYNC_LIMITS.STROKE_PREVIEW_THROTTLE_MS,
+      ),
+    [],
+  );
+  const transformThrottle = useMemo(
+    () =>
+      createThrottledEmitter<Omit<TransformPreviewPayload, 'documentId'>>(
+        (payload) => onEmitTransformRef.current?.(payload),
+        SYNC_LIMITS.DRAG_PREVIEW_THROTTLE_MS,
+      ),
+    [],
+  );
+
+  const cancelActivePreviews = useCallback(() => {
+    strokeThrottle.cancel();
+    transformThrottle.cancel();
+    if (activeStrokeMetaRef.current) {
+      const meta = activeStrokeMetaRef.current;
+      activeStrokeMetaRef.current = null;
+      onEmitStrokeRef.current?.({
+        strokeId: meta.strokeId,
+        phase: 'cancel',
+        seq: ++strokeSeqRef.current,
+        tool: meta.tool,
+        points: [],
+        stroke: meta.stroke,
+        strokeWidth: meta.strokeWidth,
+      });
+    }
+    if (hasActiveTransformRef.current) {
+      hasActiveTransformRef.current = false;
+      onEmitTransformRef.current?.({
+        phase: 'cancel',
+        seq: ++transformSeqRef.current,
+        items: [],
+      });
+    }
+  }, [strokeThrottle, transformThrottle]);
+
   const [preview, setPreview] = useState<ActivePreview | null>(null);
 
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (previewRafRef.current !== null) cancelAnimationFrame(previewRafRef.current);
+      cursorThrottle.cancel();
+      cancelActivePreviews();
     };
-  }, []);
+  }, [cursorThrottle, cancelActivePreviews, documentId]);
+
+  useEffect(() => {
+    if (!canWrite) {
+      drawSessionRef.current = null;
+      groupDragRef.current = null;
+      latestPreviewRef.current = null;
+      setPreview(null);
+      cancelActivePreviews();
+    }
+  }, [canWrite, cancelActivePreviews]);
+
+  // Allow Escape to cancel an active drawing preview cleanly without committing ghost shapes.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !drawSessionRef.current) return;
+      drawSessionRef.current = null;
+      latestPreviewRef.current = null;
+      setPreview(null);
+      cancelActivePreviews();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cancelActivePreviews]);
 
   const effectiveTool: ToolType = !canWrite || spacePanActive ? 'PAN' : activeTool;
   const stageDraggable = effectiveTool === 'PAN';
@@ -163,41 +286,113 @@ export function WhiteboardCanvas({
     [selectInteractive, onSelectIds],
   );
 
-  // Live 60fps sibling shifting during group/multi-selection drag (zero React state churn).
-  const handleDragStartNode = useCallback((id: string, startX: number, startY: number) => {
-    const activeSelection = expandSelectionWithGroups(
-      selectedIdsRef.current.includes(id) ? selectedIdsRef.current : [id],
-      objectsByIdRef.current,
-    );
-    const siblings: Array<{ id: string; startX: number; startY: number }> = [];
-    for (const sid of activeSelection) {
-      if (sid === id) continue;
-      const node = nodesMapRef.current.get(sid);
-      if (node) {
-        siblings.push({ id: sid, startX: node.x(), startY: node.y() });
-      }
-    }
-    groupDragRef.current = { draggedId: id, originX: startX, originY: startY, siblings };
-  }, []);
-
-  const handleDragMoveNode = useCallback((id: string, x: number, y: number) => {
-    const drag = groupDragRef.current;
-    if (!drag || drag.draggedId !== id || drag.siblings.length === 0) return;
+  const buildDragPreviewItems = (drag: GroupDragSession, x: number, y: number): TransformPreviewItem[] => {
+    const map = objectsByIdRef.current;
     const dx = x - drag.originX;
     const dy = y - drag.originY;
-    for (const sib of drag.siblings) {
-      const node = nodesMapRef.current.get(sib.id);
-      if (node) {
-        node.x(sib.startX + dx);
-        node.y(sib.startY + dy);
-      }
+    const items: TransformPreviewItem[] = [];
+    const primary = map[drag.draggedId];
+    if (primary) {
+      items.push({
+        objectId: primary.id,
+        x: Math.round(x * 10) / 10,
+        y: Math.round(y * 10) / 10,
+        ...(primary.width > 0 ? { width: primary.width } : {}),
+        ...(primary.height > 0 ? { height: primary.height } : {}),
+        rotation: primary.rotation,
+      });
     }
-  }, []);
+    for (const sib of drag.siblings) {
+      if (items.length >= SYNC_LIMITS.MAX_TRANSFORM_PREVIEW_ITEMS) break;
+      const sibObj = map[sib.id];
+      if (!sibObj) continue;
+      items.push({
+        objectId: sibObj.id,
+        x: Math.round((sib.startX + dx) * 10) / 10,
+        y: Math.round((sib.startY + dy) * 10) / 10,
+        ...(sibObj.width > 0 ? { width: sibObj.width } : {}),
+        ...(sibObj.height > 0 ? { height: sibObj.height } : {}),
+        rotation: sibObj.rotation,
+      });
+    }
+    return items;
+  };
+
+  // Live 60fps sibling shifting during group/multi-selection drag (zero React state churn).
+  const handleDragStartNode = useCallback(
+    (id: string, startX: number, startY: number) => {
+      const activeSelection = expandSelectionWithGroups(
+        selectedIdsRef.current.includes(id) ? selectedIdsRef.current : [id],
+        objectsByIdRef.current,
+      );
+      const siblings: Array<{ id: string; startX: number; startY: number }> = [];
+      for (const sid of activeSelection) {
+        if (sid === id) continue;
+        const node = nodesMapRef.current.get(sid);
+        if (node) {
+          siblings.push({ id: sid, startX: node.x(), startY: node.y() });
+        }
+      }
+      const drag: GroupDragSession = { draggedId: id, originX: startX, originY: startY, siblings };
+      groupDragRef.current = drag;
+
+      if (onEmitTransformRef.current) {
+        const items = buildDragPreviewItems(drag, startX, startY);
+        if (items.length > 0) {
+          hasActiveTransformRef.current = true;
+          transformThrottle.flushImmediate({
+            phase: 'start',
+            seq: ++transformSeqRef.current,
+            items,
+          });
+        }
+      }
+    },
+    [transformThrottle],
+  );
+
+  const handleDragMoveNode = useCallback(
+    (id: string, x: number, y: number) => {
+      const drag = groupDragRef.current;
+      if (!drag || drag.draggedId !== id) return;
+      if (drag.siblings.length > 0) {
+        const dx = x - drag.originX;
+        const dy = y - drag.originY;
+        for (const sib of drag.siblings) {
+          const node = nodesMapRef.current.get(sib.id);
+          if (node) {
+            node.x(sib.startX + dx);
+            node.y(sib.startY + dy);
+          }
+        }
+      }
+      if (onEmitTransformRef.current && hasActiveTransformRef.current) {
+        const items = buildDragPreviewItems(drag, x, y);
+        if (items.length > 0) {
+          transformThrottle.schedule({
+            phase: 'update',
+            seq: ++transformSeqRef.current,
+            items,
+          });
+        }
+      }
+    },
+    [transformThrottle],
+  );
 
   const handleDragEndNode = useCallback(
     (id: string, x: number, y: number) => {
       const drag = groupDragRef.current;
       groupDragRef.current = null;
+
+      if (hasActiveTransformRef.current) {
+        hasActiveTransformRef.current = false;
+        transformThrottle.flushImmediate({
+          phase: 'end',
+          seq: ++transformSeqRef.current,
+          items: [],
+        });
+      }
 
       const map = objectsByIdRef.current;
       const draggedObj = map[id];
@@ -239,7 +434,23 @@ export function WhiteboardCanvas({
 
       onDispatchOps(ops);
     },
-    [onDispatchOps],
+    [onDispatchOps, transformThrottle],
+  );
+
+  const handleTransformPreview = useCallback(
+    (phase: 'start' | 'update' | 'end', items: TransformPreviewItem[]) => {
+      if (!onEmitTransformRef.current) return;
+      if (phase === 'start') {
+        hasActiveTransformRef.current = true;
+        transformThrottle.flushImmediate({ phase: 'start', seq: ++transformSeqRef.current, items });
+      } else if (phase === 'update' && hasActiveTransformRef.current) {
+        transformThrottle.schedule({ phase: 'update', seq: ++transformSeqRef.current, items });
+      } else if (phase === 'end' && hasActiveTransformRef.current) {
+        hasActiveTransformRef.current = false;
+        transformThrottle.flushImmediate({ phase: 'end', seq: ++transformSeqRef.current, items: [] });
+      }
+    },
+    [transformThrottle],
   );
 
   const visibleObjects = useMemo(() => {
@@ -294,6 +505,7 @@ export function WhiteboardCanvas({
     if ('touches' in e.evt && e.evt.touches.length >= 2) {
       drawSessionRef.current = null;
       schedulePreview(null, true);
+      cancelActivePreviews();
       return;
     }
     if ('button' in e.evt && e.evt.button === 1) return;
@@ -310,6 +522,7 @@ export function WhiteboardCanvas({
       onSelectIds([]);
       drawSessionRef.current = {
         tool: 'SELECT',
+        strokeId: makeUuid(),
         startWorldX: world.x,
         startWorldY: world.y,
         freehandPoints: [],
@@ -385,6 +598,7 @@ export function WhiteboardCanvas({
 
     const session: DrawSession = {
       tool: effectiveTool,
+      strokeId: makeUuid(),
       startWorldX: world.x,
       startWorldY: world.y,
       freehandPoints: [world.x, world.y],
@@ -393,6 +607,22 @@ export function WhiteboardCanvas({
     drawSessionRef.current = session;
 
     if (effectiveTool === 'FREEHAND') {
+      strokeSeqRef.current += 1;
+      activeStrokeMetaRef.current = {
+        strokeId: session.strokeId,
+        tool: 'FREEHAND',
+        stroke: stylePrefs.stroke,
+        strokeWidth: stylePrefs.strokeWidth,
+      };
+      strokeThrottle.flushImmediate({
+        strokeId: session.strokeId,
+        phase: 'start',
+        seq: strokeSeqRef.current,
+        tool: 'FREEHAND',
+        points: [Math.round(world.x * 10) / 10, Math.round(world.y * 10) / 10],
+        stroke: stylePrefs.stroke,
+        strokeWidth: stylePrefs.strokeWidth,
+      });
       schedulePreview(
         {
           kind: 'FREEHAND',
@@ -402,6 +632,33 @@ export function WhiteboardCanvas({
         },
         true,
       );
+    } else if (
+      effectiveTool === 'RECT' ||
+      effectiveTool === 'CIRCLE' ||
+      effectiveTool === 'LINE' ||
+      effectiveTool === 'ARROW'
+    ) {
+      strokeSeqRef.current += 1;
+      activeStrokeMetaRef.current = {
+        strokeId: session.strokeId,
+        tool: effectiveTool,
+        stroke: stylePrefs.stroke,
+        strokeWidth: stylePrefs.strokeWidth,
+      };
+      strokeThrottle.flushImmediate({
+        strokeId: session.strokeId,
+        phase: 'start',
+        seq: strokeSeqRef.current,
+        tool: effectiveTool,
+        points: [
+          Math.round(world.x * 10) / 10,
+          Math.round(world.y * 10) / 10,
+          Math.round(world.x * 10) / 10,
+          Math.round(world.y * 10) / 10,
+        ],
+        stroke: stylePrefs.stroke,
+        strokeWidth: stylePrefs.strokeWidth,
+      });
     } else if (effectiveTool === 'ERASER') {
       for (const obj of visibleObjects) {
         if (isObjectHitByPoint(obj, world.x, world.y)) {
@@ -416,15 +673,25 @@ export function WhiteboardCanvas({
     if ('touches' in e.evt && e.evt.touches.length === 2) {
       drawSessionRef.current = null;
       schedulePreview(null, true);
+      cancelActivePreviews();
       handleTwoFingerPinch(e.evt.touches);
       return;
     }
 
-    const session = drawSessionRef.current;
-    if (!session) return;
-
     const world = getPointerWorld();
     if (!world) return;
+
+    const session = drawSessionRef.current;
+    if (onEmitCursorRef.current) {
+      cursorThrottle.schedule({
+        x: Math.round(world.x * 10) / 10,
+        y: Math.round(world.y * 10) / 10,
+        tool: effectiveTool,
+        isDrawing: Boolean(session && session.tool !== 'SELECT' && session.tool !== 'PAN'),
+      });
+    }
+
+    if (!session) return;
     const shiftHeld = 'shiftKey' in e.evt && Boolean(e.evt.shiftKey);
 
     if (session.tool === 'FREEHAND') {
@@ -433,6 +700,17 @@ export function WhiteboardCanvas({
       const lastY = pts[pts.length - 1] ?? session.startWorldY;
       if (Math.hypot(world.x - lastX, world.y - lastY) < 2) return;
       pts.push(world.x, world.y);
+      if (activeStrokeMetaRef.current) {
+        strokeThrottle.schedule({
+          strokeId: session.strokeId,
+          phase: 'update',
+          seq: ++strokeSeqRef.current,
+          tool: 'FREEHAND',
+          points: toSafePreviewPoints(pts),
+          stroke: stylePrefs.stroke,
+          strokeWidth: stylePrefs.strokeWidth,
+        });
+      }
       schedulePreview({
         kind: 'FREEHAND',
         points: pts.slice(),
@@ -467,6 +745,22 @@ export function WhiteboardCanvas({
       const box = shiftHeld
         ? constrainSquareRect(session.startWorldX, session.startWorldY, world.x, world.y)
         : createNormalizedBox(session.startWorldX, session.startWorldY, world.x, world.y);
+      if (activeStrokeMetaRef.current) {
+        strokeThrottle.schedule({
+          strokeId: session.strokeId,
+          phase: 'update',
+          seq: ++strokeSeqRef.current,
+          tool: session.tool,
+          points: [
+            Math.round(box.x * 10) / 10,
+            Math.round(box.y * 10) / 10,
+            Math.round((box.x + box.width) * 10) / 10,
+            Math.round((box.y + box.height) * 10) / 10,
+          ],
+          stroke: stylePrefs.stroke,
+          strokeWidth: stylePrefs.strokeWidth,
+        });
+      }
       schedulePreview({
         kind: session.tool,
         ...box,
@@ -481,9 +775,26 @@ export function WhiteboardCanvas({
       const end = shiftHeld
         ? constrainLineEndpoint(session.startWorldX, session.startWorldY, world.x, world.y)
         : world;
+      const pts: [number, number, number, number] = [
+        session.startWorldX,
+        session.startWorldY,
+        end.x,
+        end.y,
+      ];
+      if (activeStrokeMetaRef.current) {
+        strokeThrottle.schedule({
+          strokeId: session.strokeId,
+          phase: 'update',
+          seq: ++strokeSeqRef.current,
+          tool: session.tool,
+          points: pts.map((n) => Math.round(n * 10) / 10),
+          stroke: stylePrefs.stroke,
+          strokeWidth: stylePrefs.strokeWidth,
+        });
+      }
       schedulePreview({
         kind: session.tool,
-        points: [session.startWorldX, session.startWorldY, end.x, end.y],
+        points: pts,
         stroke: stylePrefs.stroke,
         strokeWidth: stylePrefs.strokeWidth,
       });
@@ -501,6 +812,22 @@ export function WhiteboardCanvas({
     drawSessionRef.current = null;
     const lastPreview = latestPreviewRef.current;
     schedulePreview(null, true);
+
+    if (activeStrokeMetaRef.current) {
+      const meta = activeStrokeMetaRef.current;
+      activeStrokeMetaRef.current = null;
+      const committed =
+        meta.tool === 'FREEHAND' ? session.freehandPoints.length >= 4 : true;
+      strokeThrottle.flushImmediate({
+        strokeId: meta.strokeId,
+        phase: committed ? 'end' : 'cancel',
+        seq: ++strokeSeqRef.current,
+        tool: meta.tool,
+        points: [],
+        stroke: meta.stroke,
+        strokeWidth: meta.strokeWidth,
+      });
+    }
 
     if (session.tool === 'FREEHAND') {
       if (session.freehandPoints.length < 4) return;
@@ -732,65 +1059,79 @@ export function WhiteboardCanvas({
   }
 
   return (
-    <Stage
-      ref={stageRef}
-      width={stageWidth}
-      height={stageHeight}
-      x={viewport.x}
-      y={viewport.y}
-      scaleX={viewport.scale}
-      scaleY={viewport.scale}
-      draggable={stageDraggable}
-      onWheel={handleWheel}
-      onDragMove={handleDragMove}
-      onDragEnd={handleDragEnd}
-      onMouseDown={handlePointerDown}
-      onMouseMove={handlePointerMove}
-      onMouseUp={handlePointerUp}
-      onMouseLeave={handlePointerUp}
-      onTouchStart={handlePointerDown}
-      onTouchMove={handlePointerMove}
-      onTouchEnd={handlePointerUp}
-      className={cursorClass}
-    >
-      {/* Layer 1: Non-listening infinite dot grid */}
-      <DotGridLayer
-        enabled={gridEnabled}
+    <div className="relative h-full w-full">
+      <Stage
+        ref={stageRef}
+        width={stageWidth}
+        height={stageHeight}
+        x={viewport.x}
+        y={viewport.y}
+        scaleX={viewport.scale}
+        scaleY={viewport.scale}
+        draggable={stageDraggable}
+        onWheel={handleWheel}
+        onDragMove={handleDragMove}
+        onDragEnd={handleDragEnd}
+        onMouseDown={handlePointerDown}
+        onMouseMove={handlePointerMove}
+        onMouseUp={handlePointerUp}
+        onMouseLeave={handlePointerUp}
+        onTouchStart={handlePointerDown}
+        onTouchMove={handlePointerMove}
+        onTouchEnd={handlePointerUp}
+        className={cursorClass}
+      >
+        {/* Layer 1: Non-listening infinite dot grid */}
+        <DotGridLayer
+          enabled={gridEnabled}
+          viewport={viewport}
+          stageWidth={stageWidth}
+          stageHeight={stageHeight}
+        />
+
+        {/* Layer 2: Persisted/committed canvas objects (viewport culled) */}
+        <Layer listening={selectInteractive}>
+          {visibleObjects.map((obj) => (
+            <CanvasObjectNode
+              key={obj.id}
+              workspaceId={workspaceId}
+              object={obj}
+              interactive={selectInteractive}
+              isEditingText={editingTextId === obj.id}
+              registerNode={registerNode}
+              onSelect={handleSelectObject}
+              onDragStartNode={handleDragStartNode}
+              onDragMoveNode={handleDragMoveNode}
+              onDragEndNode={handleDragEndNode}
+              onDoubleClickEdit={onStartTextEdit}
+            />
+          ))}
+        </Layer>
+
+        {/* Layer 3a: Ephemeral local pointer-move previews */}
+        <ActivePreviewLayer preview={preview} />
+
+        {/* Layer 3b: Ephemeral remote stroke & drag/transform previews */}
+        <RemotePreviewsLayer store={ephemeralStore} objectsById={objectsById} />
+
+        {/* Layer 4: Atomic multi-node selection transformer */}
+        <CanvasTransformer
+          selectedIds={selectedIds}
+          nodesMapRef={nodesMapRef}
+          objectsByIdRef={objectsByIdRef}
+          active={selectInteractive && editingTextId === null}
+          onCommitTransformOps={onDispatchOps}
+          onTransformPreview={handleTransformPreview}
+        />
+      </Stage>
+
+      {/* Screen-space crisp remote collaborator cursors */}
+      <RemoteCursorsOverlay
+        store={ephemeralStore}
         viewport={viewport}
         stageWidth={stageWidth}
         stageHeight={stageHeight}
       />
-
-      {/* Layer 2: Persisted/committed canvas objects (viewport culled) */}
-      <Layer listening={selectInteractive}>
-        {visibleObjects.map((obj) => (
-          <CanvasObjectNode
-            key={obj.id}
-            workspaceId={workspaceId}
-            object={obj}
-            interactive={selectInteractive}
-            isEditingText={editingTextId === obj.id}
-            registerNode={registerNode}
-            onSelect={handleSelectObject}
-            onDragStartNode={handleDragStartNode}
-            onDragMoveNode={handleDragMoveNode}
-            onDragEndNode={handleDragEndNode}
-            onDoubleClickEdit={onStartTextEdit}
-          />
-        ))}
-      </Layer>
-
-      {/* Layer 3: Ephemeral pointer-move previews */}
-      <ActivePreviewLayer preview={preview} />
-
-      {/* Layer 4: Atomic multi-node selection transformer */}
-      <CanvasTransformer
-        selectedIds={selectedIds}
-        nodesMapRef={nodesMapRef}
-        objectsByIdRef={objectsByIdRef}
-        active={selectInteractive && editingTextId === null}
-        onCommitTransformOps={onDispatchOps}
-      />
-    </Stage>
+    </div>
   );
 }

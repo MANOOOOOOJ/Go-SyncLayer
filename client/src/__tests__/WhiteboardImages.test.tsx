@@ -219,7 +219,7 @@ describe('Phase 6E.3 imageCache, clipboard isolation, drawer overlap & upload UI
 
     // Open Comments drawer: flush `top-14 bottom-0` and ViewportControls shifted left on sm+
     fireEvent.click(screen.getByRole('button', { name: 'Toggle comments' }));
-    const drawer = screen.getByRole('complementary', { name: 'Board comments' });
+    const drawer = await screen.findByRole('complementary', { name: 'Board comments' });
     const vpControls = screen.getByRole('toolbar', { name: 'Viewport controls' });
     expect(drawer.className).toContain('top-14');
     expect(drawer.className).toContain('bottom-0');

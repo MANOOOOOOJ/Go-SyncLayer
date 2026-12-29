@@ -1,8 +1,15 @@
 import type {
+  CursorRemovePayload,
+  CursorUpdatePayload,
   JoinWorkspaceAck,
   PresenceStatus,
   PresenceUserDTO,
+  PreviewClearPayload,
   ServerToClientEvents,
+  StrokePreviewBroadcastPayload,
+  StrokePreviewPayload,
+  TransformPreviewBroadcastPayload,
+  TransformPreviewPayload,
   WorkspaceRole,
   WorkspaceSummaryDTO,
 } from '@synclayer/shared';
@@ -35,6 +42,24 @@ export interface RealtimeContextValue {
   getWorkspacePresence: (workspaceId: string) => PresenceUserDTO[];
   subscribeMemberChanged: (listener: (payload: MemberChangedEvent) => void) => () => void;
   subscribeWorkspaceUpdated: (listener: (payload: WorkspaceSummaryDTO) => void) => () => void;
+  emitCursorMove: (payload: {
+    documentId: string;
+    x: number;
+    y: number;
+    tool: string;
+    isDrawing: boolean;
+  }) => void;
+  emitStrokePreview: (payload: StrokePreviewPayload) => void;
+  emitTransformPreview: (payload: TransformPreviewPayload) => void;
+  subscribeCursorUpdate: (listener: (payload: CursorUpdatePayload) => void) => () => void;
+  subscribeCursorRemove: (listener: (payload: CursorRemovePayload) => void) => () => void;
+  subscribeStrokePreview: (
+    listener: (payload: StrokePreviewBroadcastPayload) => void,
+  ) => () => void;
+  subscribeTransformPreview: (
+    listener: (payload: TransformPreviewBroadcastPayload) => void,
+  ) => () => void;
+  subscribePreviewClear: (listener: (payload: PreviewClearPayload) => void) => () => void;
 }
 
 const DISCONNECTED_CONTEXT: RealtimeContextValue = {
@@ -46,6 +71,14 @@ const DISCONNECTED_CONTEXT: RealtimeContextValue = {
   getWorkspacePresence: () => [],
   subscribeMemberChanged: () => () => {},
   subscribeWorkspaceUpdated: () => () => {},
+  emitCursorMove: () => {},
+  emitStrokePreview: () => {},
+  emitTransformPreview: () => {},
+  subscribeCursorUpdate: () => () => {},
+  subscribeCursorRemove: () => () => {},
+  subscribeStrokePreview: () => () => {},
+  subscribeTransformPreview: () => () => {},
+  subscribePreviewClear: () => () => {},
 };
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
@@ -61,14 +94,28 @@ export function RealtimeProvider({
   enabled = import.meta.env.MODE !== 'test',
 }: RealtimeProviderProps) {
   const { isAuthenticated, isLoading, clearLocalUser } = useAuth();
-  const [connectionState, setConnectionState] = useState<RealtimeConnectionState>('disconnected');
-  const [lastError, setLastError] = useState<string | null>(null);
+  const [connectionState, setConnectionState] = useState<RealtimeConnectionState>(() =>
+    enabled ? socketService.getState() : 'disconnected',
+  );
+  const [lastError, setLastError] = useState<string | null>(() =>
+    enabled ? socketService.getLastError() : null,
+  );
   const [presenceByWorkspace, setPresenceByWorkspace] = useState<Record<string, PresenceUserDTO[]>>(
     {},
   );
+  const joinTokenRef = useRef<Map<string, number>>(new Map());
 
   const memberListenersRef = useRef(new Set<(payload: MemberChangedEvent) => void>());
   const updatedListenersRef = useRef(new Set<(payload: WorkspaceSummaryDTO) => void>());
+  const cursorUpdateListenersRef = useRef(new Set<(payload: CursorUpdatePayload) => void>());
+  const cursorRemoveListenersRef = useRef(new Set<(payload: CursorRemovePayload) => void>());
+  const strokePreviewListenersRef = useRef(
+    new Set<(payload: StrokePreviewBroadcastPayload) => void>(),
+  );
+  const transformPreviewListenersRef = useRef(
+    new Set<(payload: TransformPreviewBroadcastPayload) => void>(),
+  );
+  const previewClearListenersRef = useRef(new Set<(payload: PreviewClearPayload) => void>());
 
   useEffect(() => {
     if (!enabled) return;
@@ -77,6 +124,7 @@ export function RealtimeProvider({
       setConnectionState(next);
       setLastError(error);
       if (next === 'disconnected' || next === 'auth_error') {
+        joinTokenRef.current.clear();
         setPresenceByWorkspace({});
       }
     });
@@ -100,6 +148,36 @@ export function RealtimeProvider({
       }
     };
 
+    const handleCursorUpdate: ServerToClientEvents['cursor:update'] = (payload) => {
+      for (const listener of cursorUpdateListenersRef.current) {
+        listener(payload);
+      }
+    };
+
+    const handleCursorRemove: ServerToClientEvents['cursor:remove'] = (payload) => {
+      for (const listener of cursorRemoveListenersRef.current) {
+        listener(payload);
+      }
+    };
+
+    const handleStrokePreview: ServerToClientEvents['canvas:stroke_preview'] = (payload) => {
+      for (const listener of strokePreviewListenersRef.current) {
+        listener(payload);
+      }
+    };
+
+    const handleTransformPreview: ServerToClientEvents['canvas:transform_preview'] = (payload) => {
+      for (const listener of transformPreviewListenersRef.current) {
+        listener(payload);
+      }
+    };
+
+    const handlePreviewClear: ServerToClientEvents['canvas:preview_clear'] = (payload) => {
+      for (const listener of previewClearListenersRef.current) {
+        listener(payload);
+      }
+    };
+
     socketService.setAuthInvalidatedHandler(() => {
       setPresenceByWorkspace({});
       clearLocalUser('/login');
@@ -108,6 +186,11 @@ export function RealtimeProvider({
     socketService.on('presence:update', handlePresenceUpdate);
     socketService.on('workspace:member_changed', handleMemberChanged);
     socketService.on('workspace:updated', handleWorkspaceUpdated);
+    socketService.on('cursor:update', handleCursorUpdate);
+    socketService.on('cursor:remove', handleCursorRemove);
+    socketService.on('canvas:stroke_preview', handleStrokePreview);
+    socketService.on('canvas:transform_preview', handleTransformPreview);
+    socketService.on('canvas:preview_clear', handlePreviewClear);
 
     return () => {
       unsubscribeState();
@@ -115,6 +198,11 @@ export function RealtimeProvider({
       socketService.off('presence:update', handlePresenceUpdate);
       socketService.off('workspace:member_changed', handleMemberChanged);
       socketService.off('workspace:updated', handleWorkspaceUpdated);
+      socketService.off('cursor:update', handleCursorUpdate);
+      socketService.off('cursor:remove', handleCursorRemove);
+      socketService.off('canvas:stroke_preview', handleStrokePreview);
+      socketService.off('canvas:transform_preview', handleTransformPreview);
+      socketService.off('canvas:preview_clear', handlePreviewClear);
       socketService.disconnect();
     };
   }, [enabled, clearLocalUser]);
@@ -132,8 +220,12 @@ export function RealtimeProvider({
   const joinWorkspace = useCallback(
     async (workspaceId: string, documentId?: string): Promise<JoinWorkspaceAck> => {
       if (!enabled) return { ok: false, error: 'NOT_CONNECTED' };
+      const token = (joinTokenRef.current.get(workspaceId) ?? 0) + 1;
+      joinTokenRef.current.set(workspaceId, token);
+
       const res = await socketService.joinWorkspace(workspaceId, documentId);
-      if (res.ok && res.onlineUsers) {
+      // Only apply ack presence if this join is still the latest active attempt for this workspace.
+      if (res.ok && res.onlineUsers && joinTokenRef.current.get(workspaceId) === token) {
         setPresenceByWorkspace((prev) => ({
           ...prev,
           [workspaceId]: res.onlineUsers!,
@@ -147,6 +239,8 @@ export function RealtimeProvider({
   const leaveWorkspace = useCallback(
     (workspaceId: string) => {
       if (!enabled) return;
+      const nextToken = (joinTokenRef.current.get(workspaceId) ?? 0) + 1;
+      joinTokenRef.current.set(workspaceId, nextToken);
       socketService.leaveWorkspace(workspaceId);
       setPresenceByWorkspace((prev) => {
         if (!(workspaceId in prev)) return prev;
@@ -191,6 +285,86 @@ export function RealtimeProvider({
     [],
   );
 
+  const emitCursorMove = useCallback(
+    (payload: {
+      documentId: string;
+      x: number;
+      y: number;
+      tool: string;
+      isDrawing: boolean;
+    }) => {
+      if (!enabled) return;
+      socketService.emitCursorMove(payload);
+    },
+    [enabled],
+  );
+
+  const emitStrokePreview = useCallback(
+    (payload: StrokePreviewPayload) => {
+      if (!enabled) return;
+      socketService.emitStrokePreview(payload);
+    },
+    [enabled],
+  );
+
+  const emitTransformPreview = useCallback(
+    (payload: TransformPreviewPayload) => {
+      if (!enabled) return;
+      socketService.emitTransformPreview(payload);
+    },
+    [enabled],
+  );
+
+  const subscribeCursorUpdate = useCallback(
+    (listener: (payload: CursorUpdatePayload) => void) => {
+      cursorUpdateListenersRef.current.add(listener);
+      return () => {
+        cursorUpdateListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const subscribeCursorRemove = useCallback(
+    (listener: (payload: CursorRemovePayload) => void) => {
+      cursorRemoveListenersRef.current.add(listener);
+      return () => {
+        cursorRemoveListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const subscribeStrokePreview = useCallback(
+    (listener: (payload: StrokePreviewBroadcastPayload) => void) => {
+      strokePreviewListenersRef.current.add(listener);
+      return () => {
+        strokePreviewListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const subscribeTransformPreview = useCallback(
+    (listener: (payload: TransformPreviewBroadcastPayload) => void) => {
+      transformPreviewListenersRef.current.add(listener);
+      return () => {
+        transformPreviewListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const subscribePreviewClear = useCallback(
+    (listener: (payload: PreviewClearPayload) => void) => {
+      previewClearListenersRef.current.add(listener);
+      return () => {
+        previewClearListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
   const value = useMemo<RealtimeContextValue>(
     () => ({
       connectionState,
@@ -201,6 +375,14 @@ export function RealtimeProvider({
       getWorkspacePresence,
       subscribeMemberChanged,
       subscribeWorkspaceUpdated,
+      emitCursorMove,
+      emitStrokePreview,
+      emitTransformPreview,
+      subscribeCursorUpdate,
+      subscribeCursorRemove,
+      subscribeStrokePreview,
+      subscribeTransformPreview,
+      subscribePreviewClear,
     }),
     [
       connectionState,
@@ -211,6 +393,14 @@ export function RealtimeProvider({
       getWorkspacePresence,
       subscribeMemberChanged,
       subscribeWorkspaceUpdated,
+      emitCursorMove,
+      emitStrokePreview,
+      emitTransformPreview,
+      subscribeCursorUpdate,
+      subscribeCursorRemove,
+      subscribeStrokePreview,
+      subscribeTransformPreview,
+      subscribePreviewClear,
     ],
   );
 

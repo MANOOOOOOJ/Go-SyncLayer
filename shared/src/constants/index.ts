@@ -147,6 +147,10 @@ export const SYNC_LIMITS = {
   CURSOR_THROTTLE_MS: 40, // 25Hz max
   STROKE_PREVIEW_THROTTLE_MS: 35,
   DRAG_PREVIEW_THROTTLE_MS: 50,
+  CURSOR_STALE_MS: 10_000,
+  PREVIEW_STALE_MS: 10_000,
+  MAX_TRANSFORM_PREVIEW_ITEMS: 50,
+  MAX_ACTIVE_REMOTE_PREVIEWS: 64,
   DB_FLUSH_DEBOUNCE_MS: 750,
   DB_FLUSH_MAX_WAIT_MS: 2000,
   MAX_OPS_PER_BATCH: 100,
@@ -156,6 +160,9 @@ export const SYNC_LIMITS = {
   MAX_OBJECT_SIZE: 20000,
   RECONNECT_FULL_SYNC_GAP: 250,
 } as const;
+
+export const PREVIEW_PHASES = ['start', 'update', 'end', 'cancel'] as const;
+export type PreviewPhase = (typeof PREVIEW_PHASES)[number];
 
 export interface TemplateMetadata {
   key: string;

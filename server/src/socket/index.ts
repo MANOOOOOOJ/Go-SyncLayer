@@ -1,10 +1,13 @@
 import type { Server as HttpServer } from 'node:http';
 import {
+  cursorMovePayloadSchema,
   getDocumentRoom,
   getUserRoom,
   getWorkspaceRoom,
   hasWorkspacePermission,
   presenceStatusPayloadSchema,
+  strokePreviewPayloadSchema,
+  transformPreviewPayloadSchema,
   workspaceJoinPayloadSchema,
   workspaceLeavePayloadSchema,
   type ClientToServerEvents,
@@ -50,7 +53,24 @@ type TypedSocket = Socket<
 const SESSION_RECHECK_INTERVAL_MS = 60_000;
 const JOIN_RATE_LIMIT_MAX = 20;
 const STATUS_RATE_LIMIT_MAX = 60;
-const RATE_LIMIT_WINDOW_MS = 60_000;
+const MINUTE_WINDOW_MS = 60_000;
+const SECOND_WINDOW_MS = 1_000;
+const CURSOR_SOCKET_RATE_MAX = 30;
+const CURSOR_DOC_RATE_MAX = 120;
+const STROKE_USER_RATE_MAX = 35;
+const STROKE_DOC_RATE_MAX = 150;
+const TRANSFORM_USER_RATE_MAX = 25;
+const TRANSFORM_DOC_RATE_MAX = 120;
+const TERMINAL_PREVIEW_RATE_MAX = 15;
+const MAX_TRACKED_STROKES_PER_SOCKET_DOC = 16;
+
+interface SocketDocEphemeralState {
+  userId: string;
+  workspaceId: string;
+  hasCursor: boolean;
+  activeStrokes: Set<string>;
+  hasTransform: boolean;
+}
 
 export interface CreateSocketServerOptions {
   /** Overrides periodic DB session re-check interval (used by automated expiry tests). */
@@ -58,20 +78,52 @@ export interface CreateSocketServerOptions {
 }
 
 /**
- * Phase 7A Socket.IO server:
+ * Phase 7A + 7B Socket.IO server:
  * - Strict Origin verification on both HTTP polling (`allowRequest`) and handshake middleware.
  * - Authenticated HTTP-only cookie JWT + DB session revocation verification.
  * - Server-authorized `workspace:<id>` and `document:<id>` rooms (zero arbitrary room joins).
  * - Ephemeral multi-tab presence (`EDITING` / `VIEWING`) with server-controlled identity.
- * - Explicit refusal of Phase 7B/7C reserved events (`cursor:move`, `canvas:stroke_preview`, `canvas:ops`).
+ * - Ephemeral live cursors (`cursor:move`), freehand/shape stroke previews (`canvas:stroke_preview`),
+ *   and drag/transform previews (`canvas:transform_preview`) with strict validation, rate limits,
+ *   document-room isolation, and full lifecycle cleanup.
+ * - Explicit refusal of reserved Phase 7C `canvas:ops` (`EVENT_NOT_ENABLED`).
  */
 export function createSocketServer(
   httpServer: HttpServer,
   options: CreateSocketServerOptions = {},
 ): TypedSocketIOServer {
   const presenceManager = new PresenceManager();
-  const joinLimiter = new SocketRateLimiter(JOIN_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
-  const statusLimiter = new SocketRateLimiter(STATUS_RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
+  const joinLimiter = new SocketRateLimiter(JOIN_RATE_LIMIT_MAX, MINUTE_WINDOW_MS);
+  const statusLimiter = new SocketRateLimiter(STATUS_RATE_LIMIT_MAX, MINUTE_WINDOW_MS);
+  const cursorSocketLimiter = new SocketRateLimiter(CURSOR_SOCKET_RATE_MAX, SECOND_WINDOW_MS);
+  const cursorDocLimiter = new SocketRateLimiter(CURSOR_DOC_RATE_MAX, SECOND_WINDOW_MS);
+  const strokeUserLimiter = new SocketRateLimiter(STROKE_USER_RATE_MAX, SECOND_WINDOW_MS);
+  const strokeDocLimiter = new SocketRateLimiter(STROKE_DOC_RATE_MAX, SECOND_WINDOW_MS);
+  const transformUserLimiter = new SocketRateLimiter(TRANSFORM_USER_RATE_MAX, SECOND_WINDOW_MS);
+  const transformDocLimiter = new SocketRateLimiter(TRANSFORM_DOC_RATE_MAX, SECOND_WINDOW_MS);
+  const terminalPreviewLimiter = new SocketRateLimiter(TERMINAL_PREVIEW_RATE_MAX, SECOND_WINDOW_MS);
+  const rateWarnLimiter = new SocketRateLimiter(1, SECOND_WINDOW_MS);
+
+  // Tracks which sockets currently own cursors/previews in which documents for O(1) cleanup.
+  const ephemeralTracker = new Map<string, Map<string, SocketDocEphemeralState>>();
+  // Guards against async workspace:join finishing after a newer join, leave, or disconnect.
+  const socketWorkspaceSeq = new Map<string, Map<string, number>>();
+
+  function nextWorkspaceSeq(socketId: string, workspaceId: string): number {
+    let byWs = socketWorkspaceSeq.get(socketId);
+    if (!byWs) {
+      byWs = new Map();
+      socketWorkspaceSeq.set(socketId, byWs);
+    }
+    const next = (byWs.get(workspaceId) ?? 0) + 1;
+    byWs.set(workspaceId, next);
+    return next;
+  }
+
+  function isCurrentWorkspaceSeq(socketId: string, workspaceId: string, seq: number): boolean {
+    return socketWorkspaceSeq.get(socketId)?.get(workspaceId) === seq;
+  }
+
   const recheckIntervalMs = options.sessionRecheckIntervalMs ?? SESSION_RECHECK_INTERVAL_MS;
 
   const io: TypedSocketIOServer = new SocketIOServer(httpServer, {
@@ -95,7 +147,102 @@ export function createSocketServer(
 
   io.use(createSocketAuthMiddleware());
 
+  function getOrCreateEphemeralEntry(
+    socketId: string,
+    documentId: string,
+    userId: string,
+    workspaceId: string,
+  ): SocketDocEphemeralState {
+    let byDoc = ephemeralTracker.get(socketId);
+    if (!byDoc) {
+      byDoc = new Map();
+      ephemeralTracker.set(socketId, byDoc);
+    }
+    let entry = byDoc.get(documentId);
+    if (!entry) {
+      entry = {
+        userId,
+        workspaceId,
+        hasCursor: false,
+        activeStrokes: new Set(),
+        hasTransform: false,
+      };
+      byDoc.set(documentId, entry);
+    }
+    return entry;
+  }
+
+  function clearEphemeralsForSocketDoc(
+    socketId: string,
+    documentId: string,
+    optionsClear: { cursors: boolean; previews: boolean },
+  ): void {
+    const byDoc = ephemeralTracker.get(socketId);
+    const entry = byDoc?.get(documentId);
+    if (!byDoc || !entry) return;
+
+    const docRoom = getDocumentRoom(documentId);
+    if (optionsClear.cursors && entry.hasCursor) {
+      entry.hasCursor = false;
+      io.to(docRoom).emit('cursor:remove', {
+        documentId,
+        userId: entry.userId,
+        socketId,
+      });
+    }
+    if (optionsClear.previews && (entry.activeStrokes.size > 0 || entry.hasTransform)) {
+      entry.activeStrokes.clear();
+      entry.hasTransform = false;
+      io.to(docRoom).emit('canvas:preview_clear', {
+        documentId,
+        userId: entry.userId,
+        socketId,
+      });
+    }
+
+    if (!entry.hasCursor && entry.activeStrokes.size === 0 && !entry.hasTransform) {
+      byDoc.delete(documentId);
+      if (byDoc.size === 0) {
+        ephemeralTracker.delete(socketId);
+      }
+    }
+  }
+
+  function clearEphemeralsForSocketWorkspace(
+    socketId: string,
+    workspaceId: string,
+    optionsClear: { cursors: boolean; previews: boolean },
+  ): void {
+    const byDoc = ephemeralTracker.get(socketId);
+    if (!byDoc) return;
+    for (const [documentId, entry] of Array.from(byDoc.entries())) {
+      if (entry.workspaceId === workspaceId) {
+        clearEphemeralsForSocketDoc(socketId, documentId, optionsClear);
+      }
+    }
+  }
+
+  function clearAllEphemeralsForSocket(socketId: string): void {
+    const byDoc = ephemeralTracker.get(socketId);
+    if (!byDoc) return;
+    for (const documentId of Array.from(byDoc.keys())) {
+      clearEphemeralsForSocketDoc(socketId, documentId, { cursors: true, previews: true });
+    }
+    ephemeralTracker.delete(socketId);
+  }
+
+  function maybeWarnRateLimited(socket: TypedSocket, refEvent: string): void {
+    if (!rateWarnLimiter.consume(`${socket.id}:${refEvent}`)) return;
+    socket.emit('error:event', {
+      code: 'RATE_LIMITED',
+      message: `Too many ${refEvent} events. Please slow down.`,
+      refEvent,
+    });
+  }
+
   function leaveWorkspaceRooms(socket: TypedSocket, workspaceId: string): void {
+    nextWorkspaceSeq(socket.id, workspaceId);
+    clearEphemeralsForSocketWorkspace(socket.id, workspaceId, { cursors: true, previews: true });
     socket.leave(getWorkspaceRoom(workspaceId));
     socket.data.joinedWorkspaces.delete(workspaceId);
 
@@ -122,12 +269,20 @@ export function createSocketServer(
 
   async function ensureSessionStillActive(socket: TypedSocket): Promise<boolean> {
     if (Date.now() >= socket.data.sessionExpiresAt) {
-      revokeAndDisconnect(socket, 'SESSION_EXPIRED', 'Your session has expired. Please sign in again.');
+      revokeAndDisconnect(
+        socket,
+        'SESSION_EXPIRED',
+        'Your session has expired. Please sign in again.',
+      );
       return false;
     }
     const active = await validateActiveSession(socket.data.sessionId, socket.data.userId);
     if (!active) {
-      revokeAndDisconnect(socket, 'SESSION_REVOKED', 'Session is no longer active. Please sign in again.');
+      revokeAndDisconnect(
+        socket,
+        'SESSION_REVOKED',
+        'Session is no longer active. Please sign in again.',
+      );
       return false;
     }
     socket.data.sessionExpiresAt = active.expiresAt.getTime();
@@ -162,11 +317,18 @@ export function createSocketServer(
 
     async evictUserFromWorkspace(workspaceId, userId, action) {
       const { evictedSocketIds } = presenceManager.evictUser(workspaceId, userId);
+      for (const socketId of evictedSocketIds) {
+        clearEphemeralsForSocketWorkspace(socketId, workspaceId, {
+          cursors: true,
+          previews: true,
+        });
+      }
       const evictedSet = new Set(evictedSocketIds);
       const sockets = await io.in(getUserRoom(userId)).fetchSockets();
       for (const s of sockets) {
         const shouldEvict = evictedSet.has(s.id) || s.data.joinedWorkspaces.has(workspaceId);
         if (!shouldEvict) continue;
+        clearEphemeralsForSocketWorkspace(s.id, workspaceId, { cursors: true, previews: true });
         s.emit('workspace:member_changed', { workspaceId, action, userId });
         s.leave(getWorkspaceRoom(workspaceId));
         s.data.joinedWorkspaces.delete(workspaceId);
@@ -188,13 +350,22 @@ export function createSocketServer(
     async notifyWorkspaceRoleChanged(workspaceId, userId, role: WorkspaceRole) {
       const canWrite = hasWorkspacePermission(role, 'canvas:write');
       presenceManager.updateRole(workspaceId, userId, role, canWrite);
+      if (!canWrite) {
+        // Immediately drop active stroke/transform previews for downgraded user.
+        for (const [socketId, byDoc] of Array.from(ephemeralTracker.entries())) {
+          for (const [documentId, entry] of Array.from(byDoc.entries())) {
+            if (entry.workspaceId === workspaceId && entry.userId === userId) {
+              clearEphemeralsForSocketDoc(socketId, documentId, { cursors: false, previews: true });
+            }
+          }
+        }
+      }
       io.to(getWorkspaceRoom(workspaceId)).emit('workspace:member_changed', {
         workspaceId,
         action: 'ROLE_CHANGED',
         userId,
         role,
       });
-      // Notify user's personal room as well in case they are viewing workspace details.
       io.to(getUserRoom(userId)).emit('workspace:member_changed', {
         workspaceId,
         action: 'ROLE_CHANGED',
@@ -209,6 +380,14 @@ export function createSocketServer(
       if (summary.isArchived) {
         const archived = presenceManager.applyWorkspaceArchived(workspaceId);
         evictedSocketIds = archived.evictedSocketIds;
+        // Clear ALL editing previews in this archived workspace immediately.
+        for (const [socketId, byDoc] of Array.from(ephemeralTracker.entries())) {
+          for (const [documentId, entry] of Array.from(byDoc.entries())) {
+            if (entry.workspaceId === workspaceId) {
+              clearEphemeralsForSocketDoc(socketId, documentId, { cursors: false, previews: true });
+            }
+          }
+        }
       } else if (summary.visibility !== 'PUBLIC') {
         const restricted = presenceManager.evictGuests(workspaceId);
         evictedSocketIds = restricted.evictedSocketIds;
@@ -219,6 +398,12 @@ export function createSocketServer(
       }
 
       if (evictedSocketIds.length > 0) {
+        for (const socketId of evictedSocketIds) {
+          clearEphemeralsForSocketWorkspace(socketId, workspaceId, {
+            cursors: true,
+            previews: true,
+          });
+        }
         const evictedSet = new Set(evictedSocketIds);
         const sockets = await io.in(getWorkspaceRoom(workspaceId)).fetchSockets();
         for (const s of sockets) {
@@ -246,9 +431,16 @@ export function createSocketServer(
     },
 
     async notifyWorkspaceDeleted(workspaceId) {
-      presenceManager.clearWorkspace(workspaceId);
+      const evictedSocketIds = presenceManager.clearWorkspace(workspaceId);
+      for (const socketId of evictedSocketIds) {
+        clearEphemeralsForSocketWorkspace(socketId, workspaceId, {
+          cursors: true,
+          previews: true,
+        });
+      }
       const sockets = await io.in(getWorkspaceRoom(workspaceId)).fetchSockets();
       for (const s of sockets) {
+        clearEphemeralsForSocketWorkspace(s.id, workspaceId, { cursors: true, previews: true });
         s.emit('error:event', {
           code: 'WORKSPACE_DELETED',
           message: 'This workspace has been deleted.',
@@ -275,8 +467,6 @@ export function createSocketServer(
       userId: socket.data.userId,
     });
 
-    // Periodic & expiry-bounded session revalidation so naturally expired or externally revoked
-    // sessions cannot keep live rooms open indefinitely.
     let recheckTimer: NodeJS.Timeout | null = null;
     const scheduleNextRecheck = () => {
       if (!socket.connected) return;
@@ -331,7 +521,12 @@ export function createSocketServer(
           }
 
           const { workspaceId, documentId } = parsed.data;
+          const joinSeq = nextWorkspaceSeq(socket.id, workspaceId);
           const access = await loadWorkspaceAccess(workspaceId, socket.data.userId);
+          if (!socket.connected || !isCurrentWorkspaceSeq(socket.id, workspaceId, joinSeq)) {
+            reply({ ok: false, error: 'JOIN_SUPERSEDED' });
+            return;
+          }
           if (!access) {
             reply({ ok: false, error: 'WORKSPACE_NOT_FOUND' });
             return;
@@ -371,9 +566,20 @@ export function createSocketServer(
             !workspace.isArchived &&
             hasWorkspacePermission(role, 'canvas:write', workspace.visibility);
 
-          // If switching documents inside the same workspace, leave the old document room first.
-          for (const [existingDocId, mappedWsId] of Array.from(socket.data.joinedDocuments.entries())) {
+          if (!socket.connected || !isCurrentWorkspaceSeq(socket.id, workspaceId, joinSeq)) {
+            reply({ ok: false, error: 'JOIN_SUPERSEDED' });
+            return;
+          }
+
+          // Clear cursors/previews and leave prior document room when switching documents.
+          for (const [existingDocId, mappedWsId] of Array.from(
+            socket.data.joinedDocuments.entries(),
+          )) {
             if (mappedWsId === workspaceId && existingDocId !== documentId) {
+              clearEphemeralsForSocketDoc(socket.id, existingDocId, {
+                cursors: true,
+                previews: true,
+              });
               socket.leave(getDocumentRoom(existingDocId));
               socket.data.joinedDocuments.delete(existingDocId);
             }
@@ -386,7 +592,6 @@ export function createSocketServer(
             socket.data.joinedDocuments.set(resolvedDoc.id, workspaceId);
           }
 
-          // Server assigns identity, role, color, and initial safe VIEWING status.
           const onlineUsers = presenceManager.join({
             workspaceId,
             socketId: socket.id,
@@ -476,6 +681,12 @@ export function createSocketServer(
 
       const updated = presenceManager.setStatus(workspaceId, socket.id, socket.data.userId, status);
       if (updated) {
+        if (updated.appliedStatus === 'VIEWING') {
+          clearEphemeralsForSocketWorkspace(socket.id, workspaceId, {
+            cursors: false,
+            previews: true,
+          });
+        }
         io.to(getWorkspaceRoom(workspaceId)).emit('presence:update', {
           workspaceId,
           onlineUsers: updated.onlineUsers,
@@ -483,35 +694,244 @@ export function createSocketServer(
       }
     });
 
-    // Explicitly reject reserved Phase 7B / 7C events during Phase 7A.
-    socket.on('cursor:move', () => {
-      socket.emit('error:event', {
-        code: 'EVENT_NOT_ENABLED',
-        message: 'Live cursor broadcasting is not enabled in Phase 7A.',
-        refEvent: 'cursor:move',
+    // ---------- Phase 7B: Ephemeral Live Cursors (world coordinates, zero DB writes) ----------
+    socket.on('cursor:move', (rawPayload) => {
+      const parsed = cursorMovePayloadSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        socket.emit('error:event', {
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid cursor payload.',
+          refEvent: 'cursor:move',
+        });
+        return;
+      }
+
+      const { documentId, x, y, tool, isDrawing } = parsed.data;
+      const workspaceId = socket.data.joinedDocuments.get(documentId);
+      if (!workspaceId) {
+        socket.emit('error:event', {
+          code: 'NOT_IN_DOCUMENT',
+          message: 'Join the document before sending cursor updates.',
+          refEvent: 'cursor:move',
+        });
+        return;
+      }
+
+      const access = presenceManager.getSocketAccess(workspaceId, socket.id);
+      if (
+        !access ||
+        access.role === 'GUEST' ||
+        !hasWorkspacePermission(access.role, 'cursor:emit')
+      ) {
+        socket.emit('error:event', {
+          code: 'FORBIDDEN',
+          message: 'You do not have permission to broadcast cursors in this document.',
+          refEvent: 'cursor:move',
+        });
+        return;
+      }
+
+      if (
+        !cursorSocketLimiter.consume(socket.id) ||
+        !cursorDocLimiter.consume(documentId)
+      ) {
+        maybeWarnRateLimited(socket, 'cursor:move');
+        return;
+      }
+
+      const entry = getOrCreateEphemeralEntry(socket.id, documentId, access.userId, workspaceId);
+      entry.hasCursor = true;
+
+      // Volatile emit prevents stale cursor frames from clogging reliable socket traffic.
+      socket.volatile.to(getDocumentRoom(documentId)).emit('cursor:update', {
+        documentId,
+        userId: access.userId,
+        socketId: socket.id,
+        name: access.name,
+        avatarUrl: access.avatarUrl,
+        color: access.color,
+        x,
+        y,
+        tool,
+        isDrawing: access.canWrite && !access.isArchived ? isDrawing : false,
       });
     });
 
-    socket.on('canvas:stroke_preview', () => {
-      socket.emit('error:event', {
-        code: 'EVENT_NOT_ENABLED',
-        message: 'Live stroke previews are not enabled in Phase 7A.',
-        refEvent: 'canvas:stroke_preview',
-      });
+    // ---------- Phase 7B: Ephemeral Stroke Previews (zero DB writes) ----------
+    socket.on('canvas:stroke_preview', (rawPayload) => {
+      const parsed = strokePreviewPayloadSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        socket.emit('error:event', {
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid stroke preview payload.',
+          refEvent: 'canvas:stroke_preview',
+        });
+        return;
+      }
+
+      const data = parsed.data;
+      const workspaceId = socket.data.joinedDocuments.get(data.documentId);
+      if (!workspaceId) {
+        socket.emit('error:event', {
+          code: 'NOT_IN_DOCUMENT',
+          message: 'Join the document before publishing stroke previews.',
+          refEvent: 'canvas:stroke_preview',
+        });
+        return;
+      }
+
+      const access = presenceManager.getSocketAccess(workspaceId, socket.id);
+      if (!access || access.role === 'GUEST' || !hasWorkspacePermission(access.role, 'canvas:write')) {
+        socket.emit('error:event', {
+          code: 'FORBIDDEN',
+          message: 'You do not have permission to publish editing previews.',
+          refEvent: 'canvas:stroke_preview',
+        });
+        return;
+      }
+      if (access.isArchived || !access.canWrite) {
+        socket.emit('error:event', {
+          code: 'WORKSPACE_ARCHIVED',
+          message: 'This workspace is read-only.',
+          refEvent: 'canvas:stroke_preview',
+        });
+        return;
+      }
+
+      const isTerminal = data.phase === 'end' || data.phase === 'cancel';
+      if (isTerminal) {
+        if (!terminalPreviewLimiter.consume(socket.id)) {
+          maybeWarnRateLimited(socket, 'canvas:stroke_preview');
+          return;
+        }
+      } else if (
+        !strokeUserLimiter.consume(access.userId) ||
+        !strokeDocLimiter.consume(data.documentId)
+      ) {
+        maybeWarnRateLimited(socket, 'canvas:stroke_preview');
+        return;
+      }
+
+      const entry = getOrCreateEphemeralEntry(socket.id, data.documentId, access.userId, workspaceId);
+      if (isTerminal) {
+        entry.activeStrokes.delete(data.strokeId);
+      } else {
+        if (
+          !entry.activeStrokes.has(data.strokeId) &&
+          entry.activeStrokes.size >= MAX_TRACKED_STROKES_PER_SOCKET_DOC
+        ) {
+          socket.emit('error:event', {
+            code: 'RATE_LIMITED',
+            message: 'Too many concurrent stroke previews.',
+            refEvent: 'canvas:stroke_preview',
+          });
+          return;
+        }
+        entry.activeStrokes.add(data.strokeId);
+      }
+
+      const outbound = {
+        ...data,
+        userId: access.userId,
+        socketId: socket.id,
+        name: access.name,
+        color: access.color,
+      };
+      const docRoom = getDocumentRoom(data.documentId);
+      if (data.phase === 'update') {
+        socket.volatile.to(docRoom).emit('canvas:stroke_preview', outbound);
+      } else {
+        socket.to(docRoom).emit('canvas:stroke_preview', outbound);
+      }
     });
 
+    // ---------- Phase 7B: Ephemeral Drag & Transform Previews (zero DB writes) ----------
+    socket.on('canvas:transform_preview', (rawPayload) => {
+      const parsed = transformPreviewPayloadSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        socket.emit('error:event', {
+          code: 'INVALID_PAYLOAD',
+          message: 'Invalid transform preview payload.',
+          refEvent: 'canvas:transform_preview',
+        });
+        return;
+      }
+
+      const data = parsed.data;
+      const workspaceId = socket.data.joinedDocuments.get(data.documentId);
+      if (!workspaceId) {
+        socket.emit('error:event', {
+          code: 'NOT_IN_DOCUMENT',
+          message: 'Join the document before publishing transform previews.',
+          refEvent: 'canvas:transform_preview',
+        });
+        return;
+      }
+
+      const access = presenceManager.getSocketAccess(workspaceId, socket.id);
+      if (!access || access.role === 'GUEST' || !hasWorkspacePermission(access.role, 'canvas:write')) {
+        socket.emit('error:event', {
+          code: 'FORBIDDEN',
+          message: 'You do not have permission to publish transform previews.',
+          refEvent: 'canvas:transform_preview',
+        });
+        return;
+      }
+      if (access.isArchived || !access.canWrite) {
+        socket.emit('error:event', {
+          code: 'WORKSPACE_ARCHIVED',
+          message: 'This workspace is read-only.',
+          refEvent: 'canvas:transform_preview',
+        });
+        return;
+      }
+
+      const isTerminal = data.phase === 'end' || data.phase === 'cancel';
+      if (isTerminal) {
+        if (!terminalPreviewLimiter.consume(socket.id)) {
+          maybeWarnRateLimited(socket, 'canvas:transform_preview');
+          return;
+        }
+      } else if (
+        !transformUserLimiter.consume(access.userId) ||
+        !transformDocLimiter.consume(data.documentId)
+      ) {
+        maybeWarnRateLimited(socket, 'canvas:transform_preview');
+        return;
+      }
+
+      const entry = getOrCreateEphemeralEntry(socket.id, data.documentId, access.userId, workspaceId);
+      entry.hasTransform = !isTerminal;
+
+      const outbound = {
+        ...data,
+        userId: access.userId,
+        socketId: socket.id,
+        name: access.name,
+        color: access.color,
+      };
+      const docRoom = getDocumentRoom(data.documentId);
+      if (data.phase === 'update') {
+        socket.volatile.to(docRoom).emit('canvas:transform_preview', outbound);
+      } else {
+        socket.to(docRoom).emit('canvas:transform_preview', outbound);
+      }
+    });
+
+    // Explicitly reject reserved Phase 7C events during Phase 7B.
     socket.on('canvas:ops', (_payload, ack) => {
       if (typeof ack === 'function') {
         ack({ ok: false, error: 'EVENT_NOT_ENABLED' });
       }
       socket.emit('error:event', {
         code: 'EVENT_NOT_ENABLED',
-        message: 'Canvas operation broadcasting is not enabled in Phase 7A.',
+        message: 'Canvas operation broadcasting is not enabled in Phase 7B.',
         refEvent: 'canvas:ops',
       });
     });
 
     socket.on('disconnecting', () => {
+      clearAllEphemeralsForSocket(socket.id);
       const leftResults = presenceManager.leaveAll(socket.id);
       for (const result of leftResults) {
         io.to(getWorkspaceRoom(result.workspaceId)).emit('presence:update', {
@@ -526,8 +946,10 @@ export function createSocketServer(
         clearTimeout(recheckTimer);
         recheckTimer = null;
       }
+      clearAllEphemeralsForSocket(socket.id);
       socket.data.joinedWorkspaces.clear();
       socket.data.joinedDocuments.clear();
+      socketWorkspaceSeq.delete(socket.id);
       logger.info('Socket client disconnected', {
         socketId: socket.id,
         userId: socket.data.userId,
@@ -536,12 +958,21 @@ export function createSocketServer(
     });
   });
 
-  // Ensure shutdown/close unregisters the single-instance bus cleanly.
   const origClose = io.close.bind(io);
   io.close = (fn?: (err?: Error) => void) => {
     clearRealtimeController(controller);
     joinLimiter.clear();
     statusLimiter.clear();
+    cursorSocketLimiter.clear();
+    cursorDocLimiter.clear();
+    strokeUserLimiter.clear();
+    strokeDocLimiter.clear();
+    transformUserLimiter.clear();
+    transformDocLimiter.clear();
+    terminalPreviewLimiter.clear();
+    rateWarnLimiter.clear();
+    ephemeralTracker.clear();
+    socketWorkspaceSeq.clear();
     return origClose(fn);
   };
 

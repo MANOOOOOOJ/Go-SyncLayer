@@ -311,7 +311,7 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       } as never);
       expect((await spoofErr).code).toBe('INVALID_PAYLOAD');
 
-      // Reserved Phase 7B/7C events explicitly refused
+      // Reserved Phase 7C event explicitly refused
       const opsAck = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
         sOutsider.emit(
           'canvas:ops',
@@ -326,7 +326,8 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       });
       expect(opsAck).toEqual({ ok: false, error: 'EVENT_NOT_ENABLED' });
 
-      const cursorRefused = waitForEvent<{ code: string; refEvent?: string }>(
+      // Phase 7B: GUEST is forbidden from broadcasting cursors even on PUBLIC docs
+      const cursorForbidden = waitForEvent<{ code: string; refEvent?: string }>(
         sOutsider,
         'error:event',
         (p) => p.refEvent === 'cursor:move',
@@ -338,13 +339,228 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
         tool: 'SELECT',
         isDrawing: false,
       });
-      expect((await cursorRefused).code).toBe('EVENT_NOT_ENABLED');
+      expect((await cursorForbidden).code).toBe('FORBIDDEN');
 
       // Keep outsider joined for archive eviction test later? Better leave cleanly.
       sOutsider.emit('workspace:leave', { workspaceId: publicWsId });
       sOutsider.disconnect();
     },
     60_000,
+  );
+
+  it(
+    'Phase 7B: isolates live cursors & stroke/transform previews per document, enforces RBAC/rate limits, clears on disconnect, and keeps revision unchanged',
+    async () => {
+      const sOwner = connectSocket(ownerCookie);
+      const sEditor = connectSocket(editorCookie);
+      const sGuest = connectSocket(outsiderCookie);
+
+      await Promise.all([waitForConnect(sOwner), waitForConnect(sEditor), waitForConnect(sGuest)]);
+
+      expect((await emitJoin(sOwner, { workspaceId: privateWsId, documentId: privateDocId })).ok).toBe(true);
+      expect((await emitJoin(sEditor, { workspaceId: privateWsId, documentId: privateDocId })).ok).toBe(true);
+      expect((await emitJoin(sGuest, { workspaceId: publicWsId, documentId: publicDocId })).ok).toBe(true);
+
+      // Cursor isolation: editor moves on privateDoc -> owner receives verified metadata; guest on publicDoc receives nothing
+      let guestSawPrivateCursor = false;
+      const onGuestCursor = () => {
+        guestSawPrivateCursor = true;
+      };
+      sGuest.on('cursor:update', onGuestCursor);
+
+      const ownerGotCursor = waitForEvent<{
+        documentId: string;
+        userId: string;
+        socketId: string;
+        name: string;
+        x: number;
+        y: number;
+        isDrawing: boolean;
+      }>(sOwner, 'cursor:update');
+
+      sEditor.emit('cursor:move', {
+        documentId: privateDocId,
+        x: 145.5,
+        y: -32,
+        tool: 'FREEHAND',
+        isDrawing: true,
+      });
+      const receivedCursor = await ownerGotCursor;
+      expect(receivedCursor).toMatchObject({
+        documentId: privateDocId,
+        userId: editorId,
+        socketId: sEditor.id,
+        name: 'P7A Editor',
+        x: 145.5,
+        y: -32,
+        isDrawing: true,
+      });
+      expect(guestSawPrivateCursor).toBe(false);
+      sGuest.off('cursor:update', onGuestCursor);
+
+      // Spoofed identity fields & cross-doc injection rejected
+      const spoofCursorErr = waitForEvent<{ code: string; refEvent?: string }>(
+        sEditor,
+        'error:event',
+        (p) => p.refEvent === 'cursor:move',
+      );
+      sEditor.emit('cursor:move', {
+        documentId: privateDocId,
+        x: 10,
+        y: 10,
+        tool: 'SELECT',
+        isDrawing: false,
+        userId: ownerId,
+      } as never);
+      expect((await spoofCursorErr).code).toBe('INVALID_PAYLOAD');
+
+      const wrongDocErr = waitForEvent<{ code: string; refEvent?: string }>(
+        sGuest,
+        'error:event',
+        (p) => p.refEvent === 'canvas:stroke_preview',
+      );
+      sGuest.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        phase: 'start',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [0, 0, 10, 10],
+        stroke: '#7C3AED',
+        strokeWidth: 3,
+      });
+      expect((await wrongDocErr).code).toBe('NOT_IN_DOCUMENT');
+
+      // Stroke preview lifecycle (start -> update -> end) & oversized rejection
+      const strokeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const ownerSawStrokeStart = waitForEvent<{ phase: string; userId: string; strokeId: string }>(
+        sOwner,
+        'canvas:stroke_preview',
+        (p) => p.strokeId === strokeId && p.phase === 'start',
+      );
+      sEditor.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId,
+        phase: 'start',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [10, 20],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      });
+      expect((await ownerSawStrokeStart).userId).toBe(editorId);
+
+      const badStrokeErr = waitForEvent<{ code: string; refEvent?: string }>(
+        sEditor,
+        'error:event',
+        (p) => p.refEvent === 'canvas:stroke_preview',
+      );
+      sEditor.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId,
+        phase: 'update',
+        seq: 2,
+        tool: 'FREEHAND',
+        points: new Array(4002).fill(1),
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      });
+      expect((await badStrokeErr).code).toBe('INVALID_PAYLOAD');
+
+      const ownerSawStrokeCancel = waitForEvent<{ phase: string; strokeId: string }>(
+        sOwner,
+        'canvas:stroke_preview',
+        (p) => p.strokeId === strokeId && p.phase === 'cancel',
+      );
+      sEditor.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId,
+        phase: 'cancel',
+        seq: 3,
+        tool: 'FREEHAND',
+        points: [],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      });
+      expect((await ownerSawStrokeCancel).phase).toBe('cancel');
+
+      // Transform preview lifecycle + GUEST forbidden
+      const guestTransformDenied = waitForEvent<{ code: string; refEvent?: string }>(
+        sGuest,
+        'error:event',
+        (p) => p.refEvent === 'canvas:transform_preview',
+      );
+      sGuest.emit('canvas:transform_preview', {
+        documentId: publicDocId,
+        phase: 'start',
+        seq: 1,
+        items: [{ objectId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', x: 1, y: 2 }],
+      });
+      expect((await guestTransformDenied).code).toBe('FORBIDDEN');
+
+      const objId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+      const ownerSawTransform = waitForEvent<{
+        phase: string;
+        userId: string;
+        items: Array<{ objectId: string; x: number; y: number }>;
+      }>(sOwner, 'canvas:transform_preview', (p) => p.phase === 'start');
+      sEditor.emit('canvas:transform_preview', {
+        documentId: privateDocId,
+        phase: 'start',
+        seq: 1,
+        items: [{ objectId: objId, x: 40, y: 60, width: 120, height: 80, rotation: 10 }],
+      });
+      const trPayload = await ownerSawTransform;
+      expect(trPayload.userId).toBe(editorId);
+      expect(trPayload.items[0]).toMatchObject({ objectId: objId, x: 40, y: 60 });
+
+      // Disconnect editor WITHOUT sending transform end -> owner MUST receive cursor:remove & canvas:preview_clear
+      // Capture socket.id BEFORE disconnect() because socket.io-client clears `.id` synchronously on disconnect.
+      const editorSocketId = sEditor.id;
+      const cursorRemoved = waitForEvent<{ documentId: string; socketId: string }>(
+        sOwner,
+        'cursor:remove',
+        (p) => p.socketId === editorSocketId,
+      );
+      const previewCleared = waitForEvent<{ documentId: string; socketId: string }>(
+        sOwner,
+        'canvas:preview_clear',
+        (p) => p.socketId === editorSocketId,
+      );
+      sEditor.disconnect();
+      const [removedPayload, clearedPayload] = await Promise.all([cursorRemoved, previewCleared]);
+      expect(removedPayload.documentId).toBe(privateDocId);
+      expect(clearedPayload.documentId).toBe(privateDocId);
+
+      // Rate limit check on cursor:move (burst > 30/sec triggers RATE_LIMITED)
+      const rateLimited = waitForEvent<{ code: string; refEvent?: string }>(
+        sOwner,
+        'error:event',
+        (p) => p.code === 'RATE_LIMITED' && p.refEvent === 'cursor:move',
+      );
+      for (let i = 0; i < 40; i++) {
+        sOwner.emit('cursor:move', {
+          documentId: privateDocId,
+          x: i,
+          y: i,
+          tool: 'SELECT',
+          isDrawing: false,
+        });
+      }
+      expect((await rateLimited).code).toBe('RATE_LIMITED');
+
+      // Ensure document revision was NEVER incremented by cursors or previews
+      const db = getPrismaClient();
+      const docAfter = await db.canvasDocument.findUnique({
+        where: { id: privateDocId },
+        select: { revision: true },
+      });
+      expect(docAfter?.revision).toBe(0);
+
+      sOwner.disconnect();
+      sGuest.disconnect();
+    },
+    90_000,
   );
 
   it(
@@ -390,7 +606,7 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       sEdTab2.disconnect();
       await tab1Remains;
 
-      // Re-mark tab 1 EDITING, then owner downgrades EDITOR -> VIEWER: must coerce to VIEWING live
+      // Re-mark tab 1 EDITING and start an active stroke preview before downgrade
       const edTab1Editing = waitForEvent<{ onlineUsers: PresenceUserDTO[] }>(
         sOwner,
         'presence:update',
@@ -399,6 +615,24 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       sEdTab1.emit('presence:status', { workspaceId: privateWsId, status: 'EDITING' });
       await edTab1Editing;
 
+      const downgradeStrokeStart = waitForEvent<{ strokeId: string; phase: string }>(
+        sOwner,
+        'canvas:stroke_preview',
+        (p) => p.phase === 'start',
+      );
+      sEdTab1.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        phase: 'start',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [5, 5],
+        stroke: '#7C3AED',
+        strokeWidth: 3,
+      });
+      await downgradeStrokeStart;
+
+      // Owner downgrades EDITOR -> VIEWER: must coerce to VIEWING and clear active editing preview live
       const downgradePresence = waitForEvent<{ onlineUsers: PresenceUserDTO[] }>(
         sOwner,
         'presence:update',
@@ -412,11 +646,48 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
         'workspace:member_changed',
         (p) => p.action === 'ROLE_CHANGED' && p.userId === editorId,
       );
+      const downgradePreviewCleared = waitForEvent<{ socketId: string }>(
+        sOwner,
+        'canvas:preview_clear',
+        (p) => p.socketId === sEdTab1.id,
+      );
       const downgradeRes = await agentOwner
         .patch(`/api/workspaces/${privateWsId}/members/${editorId}`)
         .send({ role: 'VIEWER' });
       expect(downgradeRes.status).toBe(200);
-      await Promise.all([downgradePresence, roleChangedEvent]);
+      await Promise.all([downgradePresence, roleChangedEvent, downgradePreviewCleared]);
+
+      // Downgraded VIEWER cannot publish stroke previews, and cursor isDrawing is coerced to false
+      const viewerStrokeDenied = waitForEvent<{ code: string; refEvent?: string }>(
+        sEdTab1,
+        'error:event',
+        (p) => p.refEvent === 'canvas:stroke_preview',
+      );
+      sEdTab1.emit('canvas:stroke_preview', {
+        documentId: privateDocId,
+        strokeId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+        phase: 'start',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [1, 1],
+        stroke: '#7C3AED',
+        strokeWidth: 3,
+      });
+      expect((await viewerStrokeDenied).code).toBe('FORBIDDEN');
+
+      const viewerCursorCoerced = waitForEvent<{ isDrawing: boolean; userId: string }>(
+        sOwner,
+        'cursor:update',
+        (p) => p.userId === editorId,
+      );
+      sEdTab1.emit('cursor:move', {
+        documentId: privateDocId,
+        x: 20,
+        y: 30,
+        tool: 'FREEHAND',
+        isDrawing: true,
+      });
+      expect((await viewerCursorCoerced).isDrawing).toBe(false);
 
       // Remove member -> must emit REMOVED, evict from workspace room & remove from presence
       const edRemoved = waitForEvent<{ action: string; userId: string }>(
@@ -465,6 +736,24 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
         .send({ isArchived: true });
       expect(archiveRes.status).toBe(200);
       await Promise.all([guestEvicted, ownerArchivedPresence]);
+
+      // Archived workspace blocks OWNER editing previews
+      const archivedPreviewErr = waitForEvent<{ code: string; refEvent?: string }>(
+        sOwner,
+        'error:event',
+        (p) => p.refEvent === 'canvas:stroke_preview',
+      );
+      sOwner.emit('canvas:stroke_preview', {
+        documentId: otherWsDocId,
+        strokeId: '12121212-1212-4121-8121-121212121212',
+        phase: 'start',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [1, 1],
+        stroke: '#7C3AED',
+        strokeWidth: 3,
+      });
+      expect((await archivedPreviewErr).code).toBe('WORKSPACE_ARCHIVED');
 
       // Logout revokes session -> active socket must receive session:revoked and disconnect immediately
       const revokedMsg = waitForEvent<{ code: string }>(sOwner, 'session:revoked');

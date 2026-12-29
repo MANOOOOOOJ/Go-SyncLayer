@@ -472,6 +472,7 @@ export interface PresenceUserDTO {
 export interface CursorUpdatePayload {
   documentId: string;
   userId: string;
+  socketId: string;
   name: string;
   avatarUrl: string | null;
   color: string;
@@ -481,13 +482,59 @@ export interface CursorUpdatePayload {
   isDrawing: boolean;
 }
 
+export interface CursorRemovePayload {
+  documentId: string;
+  userId: string;
+  socketId: string;
+}
+
 export interface StrokePreviewPayload {
   documentId: string;
   strokeId: string;
+  phase: 'start' | 'update' | 'end' | 'cancel';
+  seq: number;
   tool: 'FREEHAND' | 'RECT' | 'CIRCLE' | 'LINE' | 'ARROW';
   points: number[];
   stroke: string;
   strokeWidth: number;
+}
+
+export interface StrokePreviewBroadcastPayload extends StrokePreviewPayload {
+  userId: string;
+  socketId: string;
+  name: string;
+  color: string;
+}
+
+export interface TransformPreviewItem {
+  objectId: string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  rotation?: number;
+  scaleX?: number;
+  scaleY?: number;
+}
+
+export interface TransformPreviewPayload {
+  documentId: string;
+  phase: 'start' | 'update' | 'end' | 'cancel';
+  seq: number;
+  items: TransformPreviewItem[];
+}
+
+export interface TransformPreviewBroadcastPayload extends TransformPreviewPayload {
+  userId: string;
+  socketId: string;
+  name: string;
+  color: string;
+}
+
+export interface PreviewClearPayload {
+  documentId: string;
+  userId: string;
+  socketId: string;
 }
 
 // ---------- Activity & Notifications ----------
@@ -558,6 +605,7 @@ export interface ClientToServerEvents {
   ) => void;
   'workspace:leave': (payload: { workspaceId: string }) => void;
   'canvas:stroke_preview': (payload: StrokePreviewPayload) => void;
+  'canvas:transform_preview': (payload: TransformPreviewPayload) => void;
   'canvas:ops': (
     payload: {
       documentId: string;
@@ -585,9 +633,12 @@ export interface ServerToClientEvents {
     clientBatchId: string;
     ops: CanvasOp[];
   }) => void;
-  'canvas:stroke_preview': (payload: StrokePreviewPayload & { userId: string }) => void;
+  'canvas:stroke_preview': (payload: StrokePreviewBroadcastPayload) => void;
+  'canvas:transform_preview': (payload: TransformPreviewBroadcastPayload) => void;
+  'canvas:preview_clear': (payload: PreviewClearPayload) => void;
   'canvas:sync_required': (payload: { documentId: string; serverRevision: number }) => void;
   'cursor:update': (payload: CursorUpdatePayload) => void;
+  'cursor:remove': (payload: CursorRemovePayload) => void;
   'presence:update': (payload: { workspaceId: string; onlineUsers: PresenceUserDTO[] }) => void;
   'workspace:activity': (payload: ActivityLogDTO) => void;
   'workspace:member_changed': (payload: {

@@ -5,6 +5,7 @@ import {
   IMAGE_LIMITS,
   INVITATION_ROLES,
   PRESENCE_STATUSES,
+  PREVIEW_PHASES,
   SYNC_LIMITS,
   VERSION_LIMITS,
   WORKSPACE_COVER_KEYS,
@@ -340,22 +341,86 @@ export const canvasOpsPayloadSchema = z.object({
   ops: z.array(canvasOpSchema).min(1).max(SYNC_LIMITS.MAX_OPS_PER_BATCH),
 });
 
-export const cursorMovePayloadSchema = z.object({
-  documentId: z.uuid(),
-  x: finiteCoordSchema,
-  y: finiteCoordSchema,
-  tool: z.string().max(32),
-  isDrawing: z.boolean(),
-});
+export const cursorMovePayloadSchema = z
+  .object({
+    documentId: z.uuid(),
+    x: finiteCoordSchema,
+    y: finiteCoordSchema,
+    tool: z.string().trim().min(1).max(24),
+    isDrawing: z.boolean(),
+  })
+  .strict();
 
-export const strokePreviewPayloadSchema = z.object({
-  documentId: z.uuid(),
-  strokeId: z.uuid(),
-  tool: z.enum(['FREEHAND', 'RECT', 'CIRCLE', 'LINE', 'ARROW']),
-  points: z.array(finiteCoordSchema).min(2).max(SYNC_LIMITS.MAX_FREEHAND_POINTS * 2),
-  stroke: hexColorSchema,
-  strokeWidth: z.number().finite().min(1).max(48),
-});
+export const strokePreviewPayloadSchema = z
+  .object({
+    documentId: z.uuid(),
+    strokeId: z.uuid(),
+    phase: z.enum(PREVIEW_PHASES),
+    seq: z.number().int().min(0).max(1_000_000_000),
+    tool: z.enum(['FREEHAND', 'RECT', 'CIRCLE', 'LINE', 'ARROW']),
+    points: z.array(finiteCoordSchema).max(SYNC_LIMITS.MAX_FREEHAND_POINTS * 2),
+    stroke: hexColorSchema,
+    strokeWidth: z.number().finite().min(1).max(48),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.points.length % 2 !== 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['points'],
+        message: 'Points array must contain x/y coordinate pairs',
+      });
+    }
+    if ((data.phase === 'start' || data.phase === 'update') && data.points.length < 2) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['points'],
+        message: 'At least one x/y coordinate pair is required for start/update',
+      });
+    }
+    if (
+      data.tool !== 'FREEHAND' &&
+      (data.phase === 'start' || data.phase === 'update') &&
+      data.points.length !== 4
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['points'],
+        message: 'Shape/line preview requires exactly 4 coordinates [x1, y1, x2, y2]',
+      });
+    }
+  });
+
+export const transformPreviewItemSchema = z
+  .object({
+    objectId: z.uuid(),
+    x: finiteCoordSchema,
+    y: finiteCoordSchema,
+    width: finiteSizeSchema.optional(),
+    height: finiteSizeSchema.optional(),
+    rotation: z.number().finite().min(-360).max(360).optional(),
+    scaleX: z.number().finite().min(0.05).max(50).optional(),
+    scaleY: z.number().finite().min(0.05).max(50).optional(),
+  })
+  .strict();
+
+export const transformPreviewPayloadSchema = z
+  .object({
+    documentId: z.uuid(),
+    phase: z.enum(PREVIEW_PHASES),
+    seq: z.number().int().min(0).max(1_000_000_000),
+    items: z.array(transformPreviewItemSchema).max(SYNC_LIMITS.MAX_TRANSFORM_PREVIEW_ITEMS),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if ((data.phase === 'start' || data.phase === 'update') && data.items.length < 1) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['items'],
+        message: 'At least one transform preview item is required for start/update',
+      });
+    }
+  });
 
 export const presenceStatusPayloadSchema = z
   .object({

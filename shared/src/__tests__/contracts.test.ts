@@ -11,6 +11,7 @@ import {
   changePasswordSchema,
   createCommentSchema,
   createVersionSchema,
+  cursorMovePayloadSchema,
   documentQuerySchema,
   exploreQuerySchema,
   hasWorkspacePermission,
@@ -21,8 +22,10 @@ import {
   presenceStatusPayloadSchema,
   registerSchema,
   restoreVersionSchema,
+  strokePreviewPayloadSchema,
   toggleReactionSchema,
   transferOwnershipSchema,
+  transformPreviewPayloadSchema,
   updateCommentSchema,
   updateDocumentSchema,
   updateProfileSchema,
@@ -515,6 +518,130 @@ describe('@synclayer/shared contracts', () => {
         status: 'EDITING',
         userId: '33333333-3333-4333-8333-333333333333',
         name: 'Spoofed',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates Phase 7B cursor, stroke, and transform preview schemas strictly', () => {
+    const docId = '22222222-2222-4222-8222-222222222222';
+    const strokeId = '33333333-3333-4333-8333-333333333333';
+    const objId = '44444444-4444-4444-8444-444444444444';
+
+    expect(
+      cursorMovePayloadSchema.safeParse({
+        documentId: docId,
+        x: 120.5,
+        y: -40,
+        tool: 'FREEHAND',
+        isDrawing: true,
+      }).success,
+    ).toBe(true);
+    // Reject spoofed identity / room on cursor:move
+    expect(
+      cursorMovePayloadSchema.safeParse({
+        documentId: docId,
+        x: 0,
+        y: 0,
+        tool: 'SELECT',
+        isDrawing: false,
+        userId: objId,
+        color: '#000000',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      strokePreviewPayloadSchema.safeParse({
+        documentId: docId,
+        strokeId,
+        phase: 'update',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [10, 20, 30, 40],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      }).success,
+    ).toBe(true);
+    // End/cancel allow empty points
+    expect(
+      strokePreviewPayloadSchema.safeParse({
+        documentId: docId,
+        strokeId,
+        phase: 'cancel',
+        seq: 2,
+        tool: 'FREEHAND',
+        points: [],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      }).success,
+    ).toBe(true);
+    // Reject odd point count, shape with !=4 coords, and oversized freehand
+    expect(
+      strokePreviewPayloadSchema.safeParse({
+        documentId: docId,
+        strokeId,
+        phase: 'update',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: [1, 2, 3],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      }).success,
+    ).toBe(false);
+    expect(
+      strokePreviewPayloadSchema.safeParse({
+        documentId: docId,
+        strokeId,
+        phase: 'update',
+        seq: 1,
+        tool: 'RECT',
+        points: [1, 2],
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      }).success,
+    ).toBe(false);
+    expect(
+      strokePreviewPayloadSchema.safeParse({
+        documentId: docId,
+        strokeId,
+        phase: 'update',
+        seq: 1,
+        tool: 'FREEHAND',
+        points: new Array(4002).fill(1),
+        stroke: '#7C3AED',
+        strokeWidth: 4,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      transformPreviewPayloadSchema.safeParse({
+        documentId: docId,
+        phase: 'update',
+        seq: 3,
+        items: [{ objectId: objId, x: 50, y: 60, width: 120, height: 80, rotation: 15 }],
+      }).success,
+    ).toBe(true);
+    expect(
+      transformPreviewPayloadSchema.safeParse({
+        documentId: docId,
+        phase: 'update',
+        seq: 3,
+        items: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      transformPreviewPayloadSchema.safeParse({
+        documentId: docId,
+        phase: 'end',
+        seq: 4,
+        items: [],
+      }).success,
+    ).toBe(true);
+    expect(
+      transformPreviewPayloadSchema.safeParse({
+        documentId: docId,
+        phase: 'update',
+        seq: 3,
+        items: [{ objectId: objId, x: 0, y: 0, room: 'document:other' }],
       }).success,
     ).toBe(false);
   });
