@@ -94,6 +94,7 @@ model User {
   commentReactions CommentReaction[]
   uploadedAssets   WorkspaceAsset[]  @relation("AssetUploader")
   createdVersions  BoardVersion[]    @relation("VersionCreator")
+  canvasOpBatches  CanvasOpBatch[]
   activityLogs     ActivityLog[]     @relation("ActivityActor")
   notifications    Notification[]
 
@@ -194,13 +195,33 @@ model CanvasDocument {
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
-  workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workspace Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   objects   CanvasObject[]
   comments  BoardComment[]
   versions  BoardVersion[]
+  opBatches CanvasOpBatch[]
 
   @@index([workspaceId])
   @@map("canvas_documents")
+}
+
+model CanvasOpBatch {
+  documentId       String   @map("document_id") @db.Uuid
+  actorId          String   @map("actor_id") @db.Uuid
+  clientBatchId    String   @map("client_batch_id") @db.Uuid
+  requestHash      String   @map("request_hash") @db.Char(64)
+  documentRevision Int      @map("document_revision")
+  acceptedCount    Int      @map("accepted_count")
+  responseJson     Json     @map("response_json")
+  createdAt        DateTime @default(now()) @map("created_at")
+  expiresAt        DateTime @map("expires_at")
+
+  document CanvasDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  actor    User           @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@id([documentId, actorId, clientBatchId])
+  @@index([expiresAt])
+  @@map("canvas_op_batches")
 }
 
 enum BoardVersionReason {

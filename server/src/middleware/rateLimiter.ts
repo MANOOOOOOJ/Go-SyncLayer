@@ -1,4 +1,6 @@
 import { ipKeyGenerator, rateLimit, type RateLimitRequestHandler } from 'express-rate-limit';
+import { SYNC_LIMITS } from '@synclayer/shared';
+import type { RequestHandler } from 'express';
 import { env } from '../config/env.js';
 
 const CANVAS_OPS_PATH_RE = /^\/workspaces\/[^/]+\/documents\/[^/]+\/ops\/?$/;
@@ -95,15 +97,79 @@ export const inviteRateLimiter = rateLimit({
   },
 });
 
+const CANVAS_OPS_WINDOW_MS = 60 * 1000;
+const sharedCanvasOpsBuckets = new Map<string, number[]>();
+
+/**
+ * Shared in-process per-user sliding-window limiter used by BOTH REST `/ops` and Socket.IO
+ * `canvas:ops` so a single user cannot double-dip 120 REST + 120 Socket = 240 req/min.
+ * Scaling limitation: single-instance only (distributed limiter planned for Phase 7E / Redis).
+ */
+export function consumeSharedCanvasOpsUserLimit(
+  userId: string,
+  max: number = SYNC_LIMITS.MAX_CANVAS_OPS_USER_RATE_PER_MIN,
+  windowMs: number = CANVAS_OPS_WINDOW_MS,
+  now = Date.now(),
+): { allowed: boolean; retryAfterMs: number } {
+  const cutoff = now - windowMs;
+  const prev = sharedCanvasOpsBuckets.get(userId);
+  const active = prev ? prev.filter((ts) => ts > cutoff) : [];
+
+  if (active.length >= max) {
+    sharedCanvasOpsBuckets.set(userId, active);
+    const oldest = active[0] ?? now;
+    return { allowed: false, retryAfterMs: Math.max(1, windowMs - (now - oldest)) };
+  }
+
+  active.push(now);
+  sharedCanvasOpsBuckets.set(userId, active);
+
+  // Opportunistic sweep keeps memory bounded without background timers.
+  if (sharedCanvasOpsBuckets.size > 1000) {
+    for (const [key, timestamps] of sharedCanvasOpsBuckets.entries()) {
+      if (timestamps.length === 0 || timestamps[timestamps.length - 1]! <= cutoff) {
+        sharedCanvasOpsBuckets.delete(key);
+      }
+    }
+  }
+
+  return { allowed: true, retryAfterMs: 0 };
+}
+
+export function resetSharedCanvasOpsUserLimiter(): void {
+  sharedCanvasOpsBuckets.clear();
+}
+
 export function createCanvasOpsRateLimiter(options?: {
   max?: number;
   windowMs?: number;
-}): RateLimitRequestHandler {
-  return rateLimit({
-    windowMs: options?.windowMs ?? 60 * 1000,
-    limit: options?.max ?? 120,
-    keyGenerator: (req) =>
-      req.auth ? `user:${req.auth.userId}` : ipKeyGenerator(req.ip ?? 'unknown'),
+}): RateLimitRequestHandler | RequestHandler {
+  const max = options?.max ?? SYNC_LIMITS.MAX_CANVAS_OPS_USER_RATE_PER_MIN;
+  const windowMs = options?.windowMs ?? CANVAS_OPS_WINDOW_MS;
+
+  // Custom options (e.g. isolated unit tests) use an independent express-rate-limit store.
+  if (options) {
+    return rateLimit({
+      windowMs,
+      limit: max,
+      keyGenerator: (req) =>
+        req.auth ? `user:${req.auth.userId}` : ipKeyGenerator(req.ip ?? 'unknown'),
+      standardHeaders: 'draft-8',
+      legacyHeaders: false,
+      message: {
+        ok: false,
+        error: {
+          code: 'CANVAS_OPS_RATE_LIMIT_EXCEEDED',
+          message: 'Too many canvas updates. Please pause briefly and try again.',
+        },
+      },
+    });
+  }
+
+  const ipFallbackLimiter = rateLimit({
+    windowMs,
+    limit: max,
+    keyGenerator: (req) => ipKeyGenerator(req.ip ?? 'unknown'),
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     message: {
@@ -114,6 +180,29 @@ export function createCanvasOpsRateLimiter(options?: {
       },
     },
   });
+
+  // Authenticated requests share the exact per-user bucket with Socket.IO `canvas:ops`.
+  const handler: RequestHandler = (req, res, next) => {
+    if (!req.auth) {
+      ipFallbackLimiter(req, res, next);
+      return;
+    }
+    const check = consumeSharedCanvasOpsUserLimit(req.auth.userId, max, windowMs);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(check.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        error: {
+          code: 'CANVAS_OPS_RATE_LIMIT_EXCEEDED',
+          message: 'Too many canvas updates. Please pause briefly and try again.',
+        },
+      });
+      return;
+    }
+    next();
+  };
+
+  return handler;
 }
 
 export const canvasOpsRateLimiter = createCanvasOpsRateLimiter();

@@ -336,7 +336,9 @@ describe('Phase 6E.3 asset validation, storage, concurrency & mocked-DB service 
       $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
         const q = strings.join('?');
         opsSql.push(q);
+        if (q.includes('FROM "public"."workspaces"')) return [{ is_archived: false }];
         if (q.includes('canvas_documents')) return [{ id: docId, title: 'Main Board', revision: 3 }];
+        if (q.includes('canvas_op_batches')) return [];
         if (q.includes('FOR SHARE')) return []; // Neither foreignAssetId nor missing assetId exists in wsId!
         return [];
       }),
@@ -404,6 +406,7 @@ describe('Phase 6E.3 asset validation, storage, concurrency & mocked-DB service 
     };
     vi.spyOn(dbModule, 'getPrismaClient').mockReturnValue({
       $transaction: async (fn: (tx: typeof mockTxOps) => Promise<unknown>) => fn(mockTxOps),
+      $executeRaw: vi.fn(async () => 0),
     } as never);
 
     const createObjId = crypto.randomUUID();
@@ -619,16 +622,21 @@ describe('Phase 6E.3 asset validation, storage, concurrency & mocked-DB service 
       $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
         const q = strings.join('?');
         opsSql.push(q);
+        if (q.includes('FROM "public"."workspaces"')) return [{ is_archived: false }];
         if (q.includes('canvas_documents')) {
           return [{ id: docId, title: 'Main Board', revision: docRevision }];
         }
+        if (q.includes('canvas_op_batches')) return [];
         if (q.includes('workspace_assets')) {
           throw new Error('42P01: relation "public.workspace_assets" does not exist');
         }
         return [];
       }),
-      $executeRaw: vi.fn(async () => {
-        docRevision += 1;
+      $executeRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        const q = strings.join('?');
+        if (q.includes('UPDATE "public"."canvas_documents"')) {
+          docRevision += 1;
+        }
         return 1;
       }),
       canvasObject: {

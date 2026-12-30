@@ -4,7 +4,6 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { disconnectDatabase, getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
-import { batchIdempotencyCache } from '../services/document.service.js';
 import { ACCESS_COOKIE_NAME } from '../utils/cookies.js';
 
 const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
@@ -60,7 +59,6 @@ describeDb('Phase 6A Canvas Document & Transactional Ops API (real PostgreSQL)',
     if (createdEmails.length > 0) {
       await db.user.deleteMany({ where: { email: { in: createdEmails } } });
     }
-    batchIdempotencyCache.clear();
     await disconnectDatabase();
   });
 
@@ -226,8 +224,7 @@ describeDb('Phase 6A Canvas Document & Transactional Ops API (real PostgreSQL)',
       expect(replayRes.body.data.replayed).toBe(true);
       expect(replayRes.body.data.documentRevision).toBe(1);
 
-      // Simulate server restart (clear LRU cache) and retry CREATE with a NEW clientBatchId: still idempotent, NO rev bump
-      batchIdempotencyCache.clear();
+      // Retry CREATE with a NEW clientBatchId (bypasses receipt replay): still idempotent via D1 normalized equivalence, NO rev bump
       const postRestartRetry = await request(app)
         .post(`/api/workspaces/${wsA.workspaceId}/documents/${wsA.documentId}/ops`)
         .set('Cookie', `${ACCESS_COOKIE_NAME}=${editor.access}`)

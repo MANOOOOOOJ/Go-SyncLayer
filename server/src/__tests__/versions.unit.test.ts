@@ -303,6 +303,8 @@ describe('Phase 6E.5 version.service unconfigured storage & 5 MB cap guards (moc
     expect(mockQueryRaw).not.toHaveBeenCalled();
 
     // Strict restore rejects 503 STORAGE_NOT_CONFIGURED without querying workspace_assets
+    // Level 1: workspaces FOR SHARE -> Level 2: canvas_documents FOR UPDATE
+    mockQueryRaw.mockResolvedValueOnce([{ is_archived: false }]);
     mockQueryRaw.mockResolvedValueOnce([
       { id: OBJ_RECT_ID, title: 'Main Board', revision: 3, grid_enabled: true },
     ]);

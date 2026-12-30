@@ -8,10 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiClientError } from '../services/api';
 import type { CanvasTransport } from '../services/documentService';
 import { AutosaveQueue, coalescePendingOps } from '../components/whiteboard/engine/autosaveQueue';
-import {
-  isIntentAlreadyApplied,
-  reconcileBatchAck,
-} from '../components/whiteboard/engine/conflictReconcile';
+import { reconcileBatchAck } from '../components/whiteboard/engine/conflictReconcile';
 import {
   createInitialDocumentState,
   documentReducer,
@@ -260,13 +257,12 @@ describe('Phase 6D autosave queue, coalescing, retries, conflicts, and history',
     expect(onAck).not.toHaveBeenCalled();
   });
 
-  it('reconciles acks, post-eviction already-applied retries, and true remote conflicts cleanly', () => {
+  it('never quietly adopts VERSION_CONFLICT (Phase 7C C1) and protects newer local edits', () => {
     const updOp: CanvasOp = { kind: 'UPDATE', objectId: 'a', baseVersion: 1, patch: { x: 200 } };
     const matchedServer = makeRect('a', 200, 0, 2);
-    expect(isIntentAlreadyApplied(updOp, matchedServer)).toBe(true);
 
-    // Post-eviction retry whose edit IS already on server -> quiet adopt (conflictCount = 0)
-    const quiet = reconcileBatchAck(
+    // Post-expiry / VERSION_CONFLICT MUST report conflict, drop pending op, and supersede history (zero quiet adoption)
+    const expiredConflict = reconcileBatchAck(
       [updOp],
       {
         clientBatchId: 'b1',
@@ -284,9 +280,11 @@ describe('Phase 6D autosave queue, coalescing, retries, conflicts, and history',
       },
       new Set(),
     );
-    expect(quiet.conflictCount).toBe(0);
-    expect(quiet.rebaseVersions.a).toBe(2);
-    expect(quiet.supersededObjectIds).toHaveLength(0);
+    expect(expiredConflict.conflictCount).toBe(1);
+    expect(expiredConflict.dropPendingIds).toEqual(['a']);
+    expect(expiredConflict.rebaseVersions.a).toBe(2);
+    expect(expiredConflict.supersededObjectIds).toEqual(['a']);
+    expect(expiredConflict.objectsToApply).toEqual([matchedServer]);
 
     // True remote conflict -> preserves newer serverObject & marks superseded for undo/redo
     const remoteServer = makeRect('a', 999, 0, 3);

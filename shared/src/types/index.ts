@@ -2,6 +2,7 @@ import type {
   AllowedImageMimeType,
   BoardVersionReason,
   CanvasObjectType,
+  CanvasSyncRequiredReason,
   CommentReactionEmoji,
   InvitationRole,
   PlanTier,
@@ -332,6 +333,58 @@ export interface ApplyCanvasOpsResponseDTO {
   appliedObjects: CanvasObjectDTO[];
   rejected: CanvasOpRejectionDTO[];
   replayed: boolean;
+  /** True when replaying a compacted receipt (>600 KB) whose DTOs were re-read from current DB rows. */
+  receiptHydratedFromCurrent?: boolean;
+}
+
+export interface CompactCanvasOpReceiptDTO {
+  compact: true;
+  clientBatchId: string;
+  documentRevision: number;
+  appliedObjectIds: string[];
+  rejected: Array<{
+    objectId: string;
+    reason: CanvasOpRejectReason;
+    message: string;
+  }>;
+}
+
+export type StoredCanvasOpReceiptDTO = ApplyCanvasOpsResponseDTO | CompactCanvasOpReceiptDTO;
+
+export interface CanvasOpsSocketPayload {
+  documentId: string;
+  clientBatchId: string;
+  baseRevision: number;
+  ops: CanvasOp[];
+}
+
+export type CanvasOpsSocketErrorCode =
+  | 'INVALID_PAYLOAD'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'SESSION_REVOKED'
+  | 'NOT_IN_DOCUMENT'
+  | 'WORKSPACE_NOT_FOUND'
+  | 'DOCUMENT_NOT_FOUND'
+  | 'FORBIDDEN'
+  | 'WORKSPACE_ARCHIVED'
+  | 'IDEMPOTENCY_KEY_REUSED'
+  | 'RATE_LIMITED'
+  | 'INTERNAL_ERROR';
+
+export interface CanvasOpsAppliedPayload {
+  documentId: string;
+  revision: number;
+  actorId: string;
+  clientBatchId: string;
+  source: 'socket' | 'rest';
+  /** Canonical accepted & committed DTOs only (incl. tombstones with deletedAt != null). */
+  appliedObjects: CanvasObjectDTO[];
+}
+
+export interface CanvasSyncRequiredPayload {
+  documentId: string;
+  serverRevision: number;
+  reason: CanvasSyncRequiredReason;
 }
 
 export type CanvasOp =
@@ -591,12 +644,17 @@ export interface JoinWorkspaceAck {
   onlineUsers?: PresenceUserDTO[];
 }
 
-export interface CanvasOpsAck {
-  ok: boolean;
-  error?: string;
-  revision?: number;
-  rejectedObjectIds?: string[];
-}
+export type CanvasOpsAck =
+  | {
+      ok: true;
+      data: ApplyCanvasOpsResponseDTO;
+    }
+  | {
+      ok: false;
+      error: CanvasOpsSocketErrorCode | 'NOT_CONNECTED' | 'ACK_TIMEOUT';
+      message: string;
+      retryable: boolean;
+    };
 
 export interface ClientToServerEvents {
   'workspace:join': (
@@ -607,12 +665,7 @@ export interface ClientToServerEvents {
   'canvas:stroke_preview': (payload: StrokePreviewPayload) => void;
   'canvas:transform_preview': (payload: TransformPreviewPayload) => void;
   'canvas:ops': (
-    payload: {
-      documentId: string;
-      clientBatchId: string;
-      baseRevision: number;
-      ops: CanvasOp[];
-    },
+    payload: CanvasOpsSocketPayload,
     ack: (res: CanvasOpsAck) => void,
   ) => void;
   'cursor:move': (payload: {
@@ -626,17 +679,11 @@ export interface ClientToServerEvents {
 }
 
 export interface ServerToClientEvents {
-  'canvas:ops_applied': (payload: {
-    documentId: string;
-    revision: number;
-    actorId: string;
-    clientBatchId: string;
-    ops: CanvasOp[];
-  }) => void;
+  'canvas:ops_applied': (payload: CanvasOpsAppliedPayload) => void;
   'canvas:stroke_preview': (payload: StrokePreviewBroadcastPayload) => void;
   'canvas:transform_preview': (payload: TransformPreviewBroadcastPayload) => void;
   'canvas:preview_clear': (payload: PreviewClearPayload) => void;
-  'canvas:sync_required': (payload: { documentId: string; serverRevision: number }) => void;
+  'canvas:sync_required': (payload: CanvasSyncRequiredPayload) => void;
   'cursor:update': (payload: CursorUpdatePayload) => void;
   'cursor:remove': (payload: CursorRemovePayload) => void;
   'presence:update': (payload: { workspaceId: string; onlineUsers: PresenceUserDTO[] }) => void;

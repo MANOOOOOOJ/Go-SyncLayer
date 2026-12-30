@@ -1,8 +1,11 @@
 import type { Server as HttpServer } from 'node:http';
 import {
+  SYNC_LIMITS,
+  canvasOpsPayloadSchema,
   cursorMovePayloadSchema,
   getDocumentRoom,
   getUserRoom,
+  getUtf8ByteLength,
   getWorkspaceRoom,
   hasWorkspacePermission,
   presenceStatusPayloadSchema,
@@ -10,6 +13,8 @@ import {
   transformPreviewPayloadSchema,
   workspaceJoinPayloadSchema,
   workspaceLeavePayloadSchema,
+  type CanvasOpsAck,
+  type CanvasOpsSocketErrorCode,
   type ClientToServerEvents,
   type InterServerEvents,
   type JoinWorkspaceAck,
@@ -22,7 +27,10 @@ import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
 import { validateActiveSession } from '../middleware/auth.js';
+import { consumeSharedCanvasOpsUserLimit } from '../middleware/rateLimiter.js';
 import { loadWorkspaceAccess } from '../middleware/workspaceAuth.js';
+import { applyCanvasOpsBatch } from '../services/document.service.js';
+import { AppError } from '../utils/AppError.js';
 import { logger } from '../utils/logger.js';
 import { PresenceManager } from './presenceManager.js';
 import {
@@ -86,7 +94,8 @@ export interface CreateSocketServerOptions {
  * - Ephemeral live cursors (`cursor:move`), freehand/shape stroke previews (`canvas:stroke_preview`),
  *   and drag/transform previews (`canvas:transform_preview`) with strict validation, rate limits,
  *   document-room isolation, and full lifecycle cleanup.
- * - Explicit refusal of reserved Phase 7C `canvas:ops` (`EVENT_NOT_ENABLED`).
+ * - Authoritative persistent `canvas:ops` routed through the exact same `applyCanvasOpsBatch`
+ *   pipeline as REST `/ops`, with shared per-user + per-doc rate limits and post-commit broadcasts.
  */
 export function createSocketServer(
   httpServer: HttpServer,
@@ -102,6 +111,10 @@ export function createSocketServer(
   const transformUserLimiter = new SocketRateLimiter(TRANSFORM_USER_RATE_MAX, SECOND_WINDOW_MS);
   const transformDocLimiter = new SocketRateLimiter(TRANSFORM_DOC_RATE_MAX, SECOND_WINDOW_MS);
   const terminalPreviewLimiter = new SocketRateLimiter(TERMINAL_PREVIEW_RATE_MAX, SECOND_WINDOW_MS);
+  const canvasOpsDocLimiter = new SocketRateLimiter(
+    SYNC_LIMITS.MAX_CANVAS_OPS_DOC_RATE_PER_MIN,
+    MINUTE_WINDOW_MS,
+  );
   const rateWarnLimiter = new SocketRateLimiter(1, SECOND_WINDOW_MS);
 
   // Tracks which sockets currently own cursors/previews in which documents for O(1) cleanup.
@@ -455,6 +468,19 @@ export function createSocketServer(
           }
         }
       }
+    },
+
+    broadcastCanvasOpsApplied(payload, excludeSocketId) {
+      const docRoom = getDocumentRoom(payload.documentId);
+      if (excludeSocketId) {
+        io.to(docRoom).except(excludeSocketId).emit('canvas:ops_applied', payload);
+      } else {
+        io.to(docRoom).emit('canvas:ops_applied', payload);
+      }
+    },
+
+    broadcastCanvasSyncRequired(payload) {
+      io.to(getDocumentRoom(payload.documentId)).emit('canvas:sync_required', payload);
     },
   };
 
@@ -918,16 +944,177 @@ export function createSocketServer(
       }
     });
 
-    // Explicitly reject reserved Phase 7C events during Phase 7B.
-    socket.on('canvas:ops', (_payload, ack) => {
-      if (typeof ack === 'function') {
-        ack({ ok: false, error: 'EVENT_NOT_ENABLED' });
-      }
-      socket.emit('error:event', {
-        code: 'EVENT_NOT_ENABLED',
-        message: 'Canvas operation broadcasting is not enabled in Phase 7B.',
-        refEvent: 'canvas:ops',
-      });
+    // ---------- Phase 7C.2: Authoritative Persistent Canvas Operations ----------
+    socket.on('canvas:ops', (rawPayload, ack) => {
+      const reply = (res: CanvasOpsAck) => {
+        if (typeof ack === 'function') ack(res);
+      };
+
+      void (async () => {
+        try {
+          let serializedBytes = 0;
+          try {
+            serializedBytes = getUtf8ByteLength(JSON.stringify(rawPayload));
+          } catch {
+            reply({
+              ok: false,
+              error: 'INVALID_PAYLOAD',
+              message: 'Canvas operation payload is not serializable.',
+              retryable: false,
+            });
+            return;
+          }
+
+          if (serializedBytes > SYNC_LIMITS.MAX_OPS_PAYLOAD_BYTES) {
+            reply({
+              ok: false,
+              error: 'PAYLOAD_TOO_LARGE',
+              message: 'Canvas operation batch exceeds the 512 KB limit.',
+              retryable: false,
+            });
+            return;
+          }
+
+          const parsed = canvasOpsPayloadSchema.safeParse(rawPayload);
+          if (!parsed.success) {
+            reply({
+              ok: false,
+              error: 'INVALID_PAYLOAD',
+              message: 'Invalid canvas operation payload.',
+              retryable: false,
+            });
+            return;
+          }
+
+          const data = parsed.data;
+          const active = await ensureSessionStillActive(socket);
+          if (!active) {
+            reply({
+              ok: false,
+              error: 'SESSION_REVOKED',
+              message: 'Session is no longer active. Please sign in again.',
+              retryable: false,
+            });
+            return;
+          }
+
+          // Resolve workspace strictly from server-verified joinedDocuments (never client-supplied).
+          const workspaceId = socket.data.joinedDocuments.get(data.documentId);
+          if (!workspaceId) {
+            reply({
+              ok: false,
+              error: 'NOT_IN_DOCUMENT',
+              message: 'Join the document before submitting canvas edits.',
+              retryable: true,
+            });
+            return;
+          }
+
+          // Revalidate DB membership, role, visibility & archive status on every persistent write.
+          const access = await loadWorkspaceAccess(workspaceId, socket.data.userId);
+          if (!access) {
+            reply({
+              ok: false,
+              error: 'WORKSPACE_NOT_FOUND',
+              message: 'Workspace not found.',
+              retryable: false,
+            });
+            return;
+          }
+
+          const { workspace, role } = access;
+          if (!role && (workspace.isArchived || workspace.visibility !== 'PUBLIC')) {
+            reply({
+              ok: false,
+              error: 'WORKSPACE_NOT_FOUND',
+              message: 'Workspace not found.',
+              retryable: false,
+            });
+            return;
+          }
+
+          if (!hasWorkspacePermission(role, 'canvas:write', workspace.visibility)) {
+            reply({
+              ok: false,
+              error: 'FORBIDDEN',
+              message: 'You do not have permission to edit this board.',
+              retryable: false,
+            });
+            return;
+          }
+
+          if (workspace.isArchived) {
+            reply({
+              ok: false,
+              error: 'WORKSPACE_ARCHIVED',
+              message: 'This workspace is archived. Restore it before making changes.',
+              retryable: false,
+            });
+            return;
+          }
+
+          // Shared per-user limit (prevents double-dipping REST + Socket) + per-document limit.
+          const userLimit = consumeSharedCanvasOpsUserLimit(socket.data.userId);
+          if (!userLimit.allowed || !canvasOpsDocLimiter.consume(data.documentId)) {
+            maybeWarnRateLimited(socket, 'canvas:ops');
+            reply({
+              ok: false,
+              error: 'RATE_LIMITED',
+              message: 'Too many canvas updates. Please pause briefly and try again.',
+              retryable: true,
+            });
+            return;
+          }
+
+          const result = await applyCanvasOpsBatch(
+            workspaceId,
+            data.documentId,
+            socket.data.userId,
+            workspace.isArchived,
+            {
+              clientBatchId: data.clientBatchId,
+              baseRevision: data.baseRevision,
+              ops: data.ops,
+            },
+            {
+              source: 'socket',
+              excludeSocketId: socket.id,
+            },
+          );
+
+          reply({ ok: true, data: result });
+        } catch (error) {
+          if (error instanceof AppError) {
+            const mappedCode: CanvasOpsSocketErrorCode =
+              error.code === 'WORKSPACE_NOT_FOUND' ||
+              error.code === 'DOCUMENT_NOT_FOUND' ||
+              error.code === 'WORKSPACE_ARCHIVED' ||
+              error.code === 'IDEMPOTENCY_KEY_REUSED' ||
+              error.code === 'FORBIDDEN'
+                ? error.code
+                : 'INTERNAL_ERROR';
+            reply({
+              ok: false,
+              error: mappedCode,
+              message: error.message,
+              retryable: mappedCode === 'INTERNAL_ERROR',
+            });
+            return;
+          }
+
+          logger.error('Socket canvas:ops failed', {
+            socketId: socket.id,
+            userId: socket.data.userId,
+            message: error instanceof Error ? error.message : 'Unknown error',
+          });
+          reply({
+            ok: false,
+            error: 'INTERNAL_ERROR',
+            message: 'Unable to save canvas operations right now.',
+            retryable: true,
+          });
+        }
+      })();
     });
 
     socket.on('disconnecting', () => {
@@ -970,6 +1157,7 @@ export function createSocketServer(
     transformUserLimiter.clear();
     transformDocLimiter.clear();
     terminalPreviewLimiter.clear();
+    canvasOpsDocLimiter.clear();
     rateWarnLimiter.clear();
     ephemeralTracker.clear();
     socketWorkspaceSeq.clear();

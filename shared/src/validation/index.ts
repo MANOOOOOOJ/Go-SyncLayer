@@ -334,12 +334,14 @@ export const workspaceLeavePayloadSchema = z
   })
   .strict();
 
-export const canvasOpsPayloadSchema = z.object({
-  documentId: z.uuid(),
-  clientBatchId: z.uuid(),
-  baseRevision: z.number().int().min(0),
-  ops: z.array(canvasOpSchema).min(1).max(SYNC_LIMITS.MAX_OPS_PER_BATCH),
-});
+export const canvasOpsPayloadSchema = z
+  .object({
+    documentId: z.uuid(),
+    clientBatchId: z.uuid(),
+    baseRevision: z.number().int().min(0),
+    ops: z.array(canvasOpSchema).min(1).max(SYNC_LIMITS.MAX_OPS_PER_BATCH),
+  })
+  .strict();
 
 export const cursorMovePayloadSchema = z
   .object({

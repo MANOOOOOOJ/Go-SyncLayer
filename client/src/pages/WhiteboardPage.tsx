@@ -74,12 +74,15 @@ import {
 } from '../components/whiteboard/engine/imageCache';
 import {
   createHistoryState,
+  getHistoryObjectIds,
   markObjectsSuperseded,
   popRedo,
   popUndo,
   pushHistoryEntry,
   type HistoryState,
 } from '../components/whiteboard/engine/historyManager';
+import { SyncReconciler } from '../components/whiteboard/engine/syncReconciler';
+import { createHybridCanvasTransport } from '../components/whiteboard/engine/syncTransport';
 import {
   DEFAULT_STYLE_PREFS,
   type StylePrefs,
@@ -159,6 +162,9 @@ export function WhiteboardPage() {
     emitCursorMove,
     emitStrokePreview,
     emitTransformPreview,
+    emitCanvasOps,
+    subscribeCanvasOpsApplied,
+    subscribeCanvasSyncRequired,
     subscribeCursorUpdate,
     subscribeCursorRemove,
     subscribeStrokePreview,
@@ -289,6 +295,16 @@ export function WhiteboardPage() {
   viewportRef.current = viewport;
   const transportRef = useRef<CanvasTransport | null>(null);
   const queueRef = useRef<AutosaveQueue | null>(null);
+  const reconcilerRef = useRef<SyncReconciler | null>(null);
+  const isAuthenticatedRef = useRef(isAuthenticated);
+  isAuthenticatedRef.current = isAuthenticated;
+  const connectionStateRef = useRef(connectionState);
+  connectionStateRef.current = connectionState;
+  const joinedDocIdRef = useRef<string | null>(null);
+  const gridEnabledRef = useRef(gridEnabled);
+  gridEnabledRef.current = gridEnabled;
+  const emitCanvasOpsRef = useRef(emitCanvasOps);
+  emitCanvasOpsRef.current = emitCanvasOps;
 
   // Isolate clipboard and blob URL image cache per workspace and authenticated user.
   useEffect(() => {
@@ -322,51 +338,47 @@ export function WhiteboardPage() {
   useEffect(() => {
     if (!workspaceId || !documentId) return;
 
-    const transport = createRestCanvasTransport(workspaceId, documentId);
+    const restTransport = createRestCanvasTransport(workspaceId, documentId);
+    const transport = createHybridCanvasTransport({
+      workspaceId,
+      documentId,
+      isSocketReady: () =>
+        isAuthenticatedRef.current &&
+        connectionStateRef.current === 'connected' &&
+        joinedDocIdRef.current === documentId,
+      emitCanvasOps: (payload, timeoutMs) => emitCanvasOpsRef.current(payload, timeoutMs),
+      restTransport,
+    });
     transportRef.current = transport;
 
     const queue = new AutosaveQueue({
       transport,
-      getBaseRevision: () => docStateRef.current.revision,
+      getBaseRevision: () => reconcilerRef.current?.getLastSyncedRevision() ?? docStateRef.current.revision,
       getServerKnownIds: () => serverKnownIdsRef.current,
       onStatusChange: setQueueSnapshot,
       onBatchAck: (sentOps, response, remainingPendingIds) => {
+        const reconciler = reconcilerRef.current;
+        if (reconciler) {
+          reconciler.handleBatchAck(sentOps, response, remainingPendingIds);
+          return;
+        }
         const result = reconcileBatchAck(sentOps, response, remainingPendingIds);
-
-        for (const obj of response.appliedObjects) {
-          serverKnownIdsRef.current.add(obj.id);
-        }
+        for (const obj of response.appliedObjects) serverKnownIdsRef.current.add(obj.id);
         for (const rej of response.rejected) {
-          if (rej.serverObject) {
-            serverKnownIdsRef.current.add(rej.serverObject.id);
-          }
+          if (rej.serverObject) serverKnownIdsRef.current.add(rej.serverObject.id);
         }
-
         queue.rebasePendingVersions(result.rebaseVersions);
-        if (result.dropPendingIds.length > 0) {
-          queue.dropPendingForObjects(result.dropPendingIds);
-        }
-
+        if (result.dropPendingIds.length > 0) queue.dropPendingForObjects(result.dropPendingIds);
         dispatchDoc({
           type: 'APPLY_SERVER_OBJECTS',
           objects: result.objectsToApply,
           revision: response.documentRevision,
           versionUpdates: result.rebaseVersions,
+          onlyIfNewerVersion: true,
         });
         ephemeralStoreRef.current?.reconcileObjects(result.objectsToApply.map((o) => o.id));
-
         if (result.supersededObjectIds.length > 0) {
           setHistoryState((prev) => markObjectsSuperseded(prev, result.supersededObjectIds));
-        }
-
-        if (result.conflictCount > 0) {
-          setConflictCount((prev) => prev + result.conflictCount);
-          const msg = `${result.conflictCount} edit${result.conflictCount === 1 ? '' : 's'} conflicted with newer server changes. Newer server state was preserved.`;
-          setNotice(msg);
-          announce(msg);
-        } else if (result.hardRejections.length > 0) {
-          setNotice(result.hardRejections[0]!.message);
-          announce(result.hardRejections[0]!.message);
         }
       },
       onFatalError: (status, message) => {
@@ -381,6 +393,104 @@ export function WhiteboardPage() {
     });
     queueRef.current = queue;
 
+    const reconciler = new SyncReconciler({
+      documentId,
+      loadSnapshot: (sinceRevision, signal) => transport.loadSnapshot(sinceRevision, signal),
+      getLocalObjects: () => docStateRef.current.objectsById,
+      getLocalGridEnabled: () => gridEnabledRef.current,
+      getPendingObjectIds: () => queue.getPendingObjectIds(),
+      getServerKnownIds: () => serverKnownIdsRef.current,
+      getHistoryObjectIds: () => getHistoryObjectIds(historyRef.current),
+      getSupersededObjectIds: () => historyRef.current.supersededObjectIds,
+      addServerKnownIds: (ids) => {
+        for (const id of ids) serverKnownIdsRef.current.add(id);
+      },
+      canRunSync: () => true,
+      isForegroundEligible: () =>
+        isAuthenticatedRef.current &&
+        connectionStateRef.current === 'connected' &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible',
+      applyMetadataPreserveViewport: (doc, workspace) => {
+        setGridEnabled(doc.gridEnabled);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                document: {
+                  ...prev.document,
+                  title: doc.title,
+                  gridEnabled: doc.gridEnabled,
+                  revision: doc.revision,
+                  updatedAt: doc.updatedAt,
+                },
+                workspace,
+              }
+            : prev,
+        );
+      },
+      applyServerObjects: (args) => {
+        dispatchDoc({
+          type: 'APPLY_SERVER_OBJECTS',
+          ...args,
+        });
+      },
+      replaceMergedSnapshot: (objectsById, revision) => {
+        dispatchDoc({
+          type: 'REPLACE_MERGED',
+          objectsById,
+          revision,
+        });
+      },
+      markHistorySuperseded: (objectIds) => {
+        setHistoryState((prev) => markObjectsSuperseded(prev, objectIds));
+      },
+      resetHistory: () => {
+        setHistoryState(createHistoryState());
+      },
+      pruneSelectedIds: (deletedIds) => {
+        const drop = new Set(deletedIds);
+        setSelectedIds((prev) => {
+          const next = prev.filter((id) => !drop.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+        setEditingTextId((prev) => (prev && drop.has(prev) ? null : prev));
+      },
+      reconcileEphemerals: (objectIds) => {
+        ephemeralStoreRef.current?.reconcileObjects(objectIds);
+      },
+      onAckProcessed: (result) => {
+        queue.rebasePendingVersions(result.rebaseVersions);
+        if (result.dropPendingIds.length > 0) {
+          queue.dropPendingForObjects(result.dropPendingIds);
+        }
+        if (result.conflictCount > 0) {
+          setConflictCount((prev) => prev + result.conflictCount);
+          const msg = `${result.conflictCount} pending edit${result.conflictCount === 1 ? '' : 's'} expired or conflicted with newer server changes. Latest server state was kept.`;
+          setNotice(msg);
+          announce(msg);
+        } else if (result.hardRejections.length > 0) {
+          const first = result.hardRejections[0]!;
+          const msg =
+            first.reason === 'ID_CONFLICT'
+              ? 'This object conflicted with an existing server object. Latest server state was kept.'
+              : first.message;
+          setNotice(msg);
+          announce(msg);
+        }
+      },
+      onNotice: (msg) => {
+        setNotice(msg);
+        announce(msg);
+      },
+      onSyncError: (err) => {
+        setNotice(
+          err instanceof ApiClientError ? err.message : 'Unable to sync latest changes.',
+        );
+      },
+    });
+    reconcilerRef.current = reconciler;
+
     const onOnline = () => queue.handleOnline();
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (queue.getSnapshot().hasUnsaved) {
@@ -394,6 +504,7 @@ export function WhiteboardPage() {
       }
     };
     const onVisibilityChange = () => {
+      reconciler.handleVisibilityChange(document.visibilityState);
       if (document.visibilityState === 'hidden' && queue.getSnapshot().hasUnsaved) {
         queue.flushKeepalive();
       }
@@ -412,7 +523,10 @@ export function WhiteboardPage() {
       if (queue.getSnapshot().hasUnsaved) {
         queue.flushKeepalive();
       }
+      reconciler.dispose();
       queue.dispose();
+      joinedDocIdRef.current = null;
+      if (reconcilerRef.current === reconciler) reconcilerRef.current = null;
       if (queueRef.current === queue) queueRef.current = null;
       if (transportRef.current === transport) transportRef.current = null;
     };
@@ -437,6 +551,7 @@ export function WhiteboardPage() {
           objects: data.objects,
           revision: data.document.revision,
         });
+        reconcilerRef.current?.markHydrated(data.document.revision);
         setHistoryState(createHistoryState());
         setConflictCount(0);
         setNotice(null);
@@ -610,6 +725,7 @@ export function WhiteboardPage() {
           objects: res.objects,
           revision: res.document.revision,
         });
+        reconcilerRef.current?.markHydrated(res.document.revision);
         setGridEnabled(res.document.gridEnabled);
         setHistoryState(createHistoryState());
         setSelectedIds([]);
@@ -808,6 +924,24 @@ export function WhiteboardPage() {
   );
 
   const handleSyncLatest = useCallback(async () => {
+    const reconciler = reconcilerRef.current;
+    if (reconciler && reconciler.isHydrated()) {
+      if (isSyncingDelta) return;
+      setIsSyncingDelta(true);
+      try {
+        // D4.1: Manual Sync bypasses nextAllowedSyncAt ONCE without disabling backoff on failure.
+        reconciler.requestSync('GAP', { manual: true });
+        void loadComments();
+        setConflictCount(0);
+        if (queueSnapshot.status !== 'auth_error' && queueSnapshot.status !== 'read_only_error') {
+          setNotice(null);
+        }
+      } finally {
+        setIsSyncingDelta(false);
+      }
+      return;
+    }
+
     const transport = transportRef.current;
     if (!transport || isSyncingDelta) return;
     setIsSyncingDelta(true);
@@ -822,6 +956,7 @@ export function WhiteboardPage() {
         objects: delta.objects,
         revision: delta.document.revision,
         protectedIds,
+        onlyIfNewerVersion: true,
       });
       ephemeralStoreRef.current?.reconcileObjects(delta.objects.map((o) => o.id));
       setGridEnabled(delta.document.gridEnabled);
@@ -857,18 +992,30 @@ export function WhiteboardPage() {
   const liveOnlineUsers = loadedWorkspaceId ? getWorkspacePresence(loadedWorkspaceId) : [];
 
   useEffect(() => {
-    if (!isAuthenticated || !loadedWorkspaceId || !loadedDocumentId) return;
-    if (connectionState !== 'connected') return;
+    if (!isAuthenticated || !loadedWorkspaceId || !loadedDocumentId) {
+      joinedDocIdRef.current = null;
+      reconcilerRef.current?.cancelAllSyncWork();
+      return;
+    }
+    if (connectionState !== 'connected') {
+      joinedDocIdRef.current = null;
+      reconcilerRef.current?.cancelAllSyncWork();
+      return;
+    }
 
     let cancelled = false;
     void joinWorkspace(loadedWorkspaceId, loadedDocumentId).then((res) => {
       if (cancelled || !res.ok) return;
+      joinedDocIdRef.current = loadedDocumentId;
+      reconcilerRef.current?.handleReconnectAck(res.revision);
       const desired = canWrite && !presenting && !loadedIsArchived ? 'EDITING' : 'VIEWING';
       setPresenceStatus(loadedWorkspaceId, desired);
     });
 
     return () => {
       cancelled = true;
+      joinedDocIdRef.current = null;
+      reconcilerRef.current?.cancelAllSyncWork();
       leaveWorkspace(loadedWorkspaceId);
     };
   }, [
@@ -881,6 +1028,35 @@ export function WhiteboardPage() {
     setPresenceStatus,
     // Deliberately keep status transitions in the dedicated effect below to avoid leave/rejoin churn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  ]);
+
+  // Phase 7C.3: subscribe authoritative canvas:ops_applied & canvas:sync_required broadcasts.
+  useEffect(() => {
+    if (!loadedDocumentId || !isAuthenticated || connectionState !== 'connected') {
+      reconcilerRef.current?.syncEligibilityUpdated();
+      return;
+    }
+    reconcilerRef.current?.syncEligibilityUpdated();
+
+    const unsubApplied = subscribeCanvasOpsApplied((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      reconcilerRef.current?.handleRemoteOpsApplied(payload);
+    });
+    const unsubSyncRequired = subscribeCanvasSyncRequired((payload) => {
+      if (payload.documentId !== loadedDocumentId) return;
+      reconcilerRef.current?.handleSyncRequired(payload);
+    });
+
+    return () => {
+      unsubApplied();
+      unsubSyncRequired();
+    };
+  }, [
+    loadedDocumentId,
+    isAuthenticated,
+    connectionState,
+    subscribeCanvasOpsApplied,
+    subscribeCanvasSyncRequired,
   ]);
 
   useEffect(() => {

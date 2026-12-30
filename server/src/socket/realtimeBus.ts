@@ -1,4 +1,9 @@
-import type { WorkspaceRole, WorkspaceSummaryDTO } from '@synclayer/shared';
+import type {
+  CanvasOpsAppliedPayload,
+  CanvasSyncRequiredPayload,
+  WorkspaceRole,
+  WorkspaceSummaryDTO,
+} from '@synclayer/shared';
 
 export interface RealtimeController {
   disconnectRevokedSessions(sessionIds: string[], code?: string): Promise<void>;
@@ -15,6 +20,8 @@ export interface RealtimeController {
   ): Promise<void>;
   notifyWorkspaceUpdated(workspaceId: string, summary: WorkspaceSummaryDTO): Promise<void>;
   notifyWorkspaceDeleted(workspaceId: string): Promise<void>;
+  broadcastCanvasOpsApplied(payload: CanvasOpsAppliedPayload, excludeSocketId?: string): void;
+  broadcastCanvasSyncRequired(payload: CanvasSyncRequiredPayload): void;
 }
 
 /**
@@ -81,4 +88,17 @@ export async function notifyWorkspaceUpdated(
 export async function notifyWorkspaceDeleted(workspaceId: string): Promise<void> {
   if (!activeController) return;
   await activeController.notifyWorkspaceDeleted(workspaceId);
+}
+
+export function broadcastCanvasOpsApplied(
+  payload: CanvasOpsAppliedPayload,
+  excludeSocketId?: string,
+): void {
+  if (!activeController) return;
+  activeController.broadcastCanvasOpsApplied(payload, excludeSocketId);
+}
+
+export function broadcastCanvasSyncRequired(payload: CanvasSyncRequiredPayload): void {
+  if (!activeController) return;
+  activeController.broadcastCanvasSyncRequired(payload);
 }

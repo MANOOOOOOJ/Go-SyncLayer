@@ -1,4 +1,8 @@
 import type {
+  CanvasOpsAck,
+  CanvasOpsAppliedPayload,
+  CanvasOpsSocketPayload,
+  CanvasSyncRequiredPayload,
   CursorRemovePayload,
   CursorUpdatePayload,
   JoinWorkspaceAck,
@@ -51,6 +55,9 @@ export interface RealtimeContextValue {
   }) => void;
   emitStrokePreview: (payload: StrokePreviewPayload) => void;
   emitTransformPreview: (payload: TransformPreviewPayload) => void;
+  emitCanvasOps: (payload: CanvasOpsSocketPayload, timeoutMs?: number) => Promise<CanvasOpsAck>;
+  subscribeCanvasOpsApplied: (listener: (payload: CanvasOpsAppliedPayload) => void) => () => void;
+  subscribeCanvasSyncRequired: (listener: (payload: CanvasSyncRequiredPayload) => void) => () => void;
   subscribeCursorUpdate: (listener: (payload: CursorUpdatePayload) => void) => () => void;
   subscribeCursorRemove: (listener: (payload: CursorRemovePayload) => void) => () => void;
   subscribeStrokePreview: (
@@ -74,6 +81,14 @@ const DISCONNECTED_CONTEXT: RealtimeContextValue = {
   emitCursorMove: () => {},
   emitStrokePreview: () => {},
   emitTransformPreview: () => {},
+  emitCanvasOps: async () => ({
+    ok: false,
+    error: 'NOT_CONNECTED',
+    message: 'Realtime socket is not connected.',
+    retryable: true,
+  }),
+  subscribeCanvasOpsApplied: () => () => {},
+  subscribeCanvasSyncRequired: () => () => {},
   subscribeCursorUpdate: () => () => {},
   subscribeCursorRemove: () => () => {},
   subscribeStrokePreview: () => () => {},
@@ -116,6 +131,12 @@ export function RealtimeProvider({
     new Set<(payload: TransformPreviewBroadcastPayload) => void>(),
   );
   const previewClearListenersRef = useRef(new Set<(payload: PreviewClearPayload) => void>());
+  const canvasOpsAppliedListenersRef = useRef(
+    new Set<(payload: CanvasOpsAppliedPayload) => void>(),
+  );
+  const canvasSyncRequiredListenersRef = useRef(
+    new Set<(payload: CanvasSyncRequiredPayload) => void>(),
+  );
 
   useEffect(() => {
     if (!enabled) return;
@@ -178,6 +199,18 @@ export function RealtimeProvider({
       }
     };
 
+    const handleCanvasOpsApplied: ServerToClientEvents['canvas:ops_applied'] = (payload) => {
+      for (const listener of canvasOpsAppliedListenersRef.current) {
+        listener(payload);
+      }
+    };
+
+    const handleCanvasSyncRequired: ServerToClientEvents['canvas:sync_required'] = (payload) => {
+      for (const listener of canvasSyncRequiredListenersRef.current) {
+        listener(payload);
+      }
+    };
+
     socketService.setAuthInvalidatedHandler(() => {
       setPresenceByWorkspace({});
       clearLocalUser('/login');
@@ -191,6 +224,8 @@ export function RealtimeProvider({
     socketService.on('canvas:stroke_preview', handleStrokePreview);
     socketService.on('canvas:transform_preview', handleTransformPreview);
     socketService.on('canvas:preview_clear', handlePreviewClear);
+    socketService.on('canvas:ops_applied', handleCanvasOpsApplied);
+    socketService.on('canvas:sync_required', handleCanvasSyncRequired);
 
     return () => {
       unsubscribeState();
@@ -203,6 +238,8 @@ export function RealtimeProvider({
       socketService.off('canvas:stroke_preview', handleStrokePreview);
       socketService.off('canvas:transform_preview', handleTransformPreview);
       socketService.off('canvas:preview_clear', handlePreviewClear);
+      socketService.off('canvas:ops_applied', handleCanvasOpsApplied);
+      socketService.off('canvas:sync_required', handleCanvasSyncRequired);
       socketService.disconnect();
     };
   }, [enabled, clearLocalUser]);
@@ -315,6 +352,41 @@ export function RealtimeProvider({
     [enabled],
   );
 
+  const emitCanvasOps = useCallback(
+    (payload: CanvasOpsSocketPayload, timeoutMs?: number): Promise<CanvasOpsAck> => {
+      if (!enabled) {
+        return Promise.resolve({
+          ok: false,
+          error: 'NOT_CONNECTED',
+          message: 'Realtime socket is not connected.',
+          retryable: true,
+        });
+      }
+      return socketService.emitCanvasOps(payload, timeoutMs);
+    },
+    [enabled],
+  );
+
+  const subscribeCanvasOpsApplied = useCallback(
+    (listener: (payload: CanvasOpsAppliedPayload) => void) => {
+      canvasOpsAppliedListenersRef.current.add(listener);
+      return () => {
+        canvasOpsAppliedListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const subscribeCanvasSyncRequired = useCallback(
+    (listener: (payload: CanvasSyncRequiredPayload) => void) => {
+      canvasSyncRequiredListenersRef.current.add(listener);
+      return () => {
+        canvasSyncRequiredListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
   const subscribeCursorUpdate = useCallback(
     (listener: (payload: CursorUpdatePayload) => void) => {
       cursorUpdateListenersRef.current.add(listener);
@@ -378,6 +450,9 @@ export function RealtimeProvider({
       emitCursorMove,
       emitStrokePreview,
       emitTransformPreview,
+      emitCanvasOps,
+      subscribeCanvasOpsApplied,
+      subscribeCanvasSyncRequired,
       subscribeCursorUpdate,
       subscribeCursorRemove,
       subscribeStrokePreview,
@@ -396,6 +471,9 @@ export function RealtimeProvider({
       emitCursorMove,
       emitStrokePreview,
       emitTransformPreview,
+      emitCanvasOps,
+      subscribeCanvasOpsApplied,
+      subscribeCanvasSyncRequired,
       subscribeCursorUpdate,
       subscribeCursorRemove,
       subscribeStrokePreview,

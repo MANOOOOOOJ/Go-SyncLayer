@@ -1,4 +1,6 @@
 import type {
+  CanvasOpsAck,
+  CanvasOpsSocketPayload,
   ClientToServerEvents,
   JoinWorkspaceAck,
   PresenceStatus,
@@ -281,6 +283,39 @@ class SocketService {
   emitTransformPreview(payload: TransformPreviewPayload): void {
     if (!this.socket || !this.socket.connected) return;
     this.socket.emit('canvas:transform_preview', payload);
+  }
+
+  emitCanvasOps(payload: CanvasOpsSocketPayload, timeoutMs = 8_000): Promise<CanvasOpsAck> {
+    if (!this.socket || !this.socket.connected) {
+      return Promise.resolve({
+        ok: false,
+        error: 'NOT_CONNECTED',
+        message: 'Realtime socket is not connected.',
+        retryable: true,
+      });
+    }
+
+    const socket = this.socket;
+    return new Promise<CanvasOpsAck>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          ok: false,
+          error: 'ACK_TIMEOUT',
+          message: 'Timed out waiting for server confirmation.',
+          retryable: true,
+        });
+      }, timeoutMs);
+
+      socket.emit('canvas:ops', payload, (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
   }
 
   on<E extends keyof ServerToClientEvents>(event: E, handler: ServerToClientEvents[E]): void {

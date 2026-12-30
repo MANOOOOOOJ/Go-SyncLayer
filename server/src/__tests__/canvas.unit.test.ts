@@ -10,6 +10,7 @@ import {
 import {
   BatchIdempotencyCache,
   buildBatchActivityMeta,
+  sha256CanonicalBatchOps,
   toCanvasDocumentDTO,
   toCanvasObjectDTO,
 } from '../utils/canvasOps.js';
@@ -142,5 +143,70 @@ describe('Phase 6A canvas unit tests', () => {
     const blocked = await request(testApp).post(`/api/workspaces/${wsId}/documents/${docId}/ops`);
     expect(blocked.status).toBe(429);
     expect(blocked.body.error.code).toBe('CANVAS_OPS_RATE_LIMIT_EXCEEDED');
+  });
+
+  it('sha256CanonicalBatchOps hashes ops deterministically across key order and -0 while ignoring baseRevision', () => {
+    const objId = '11111111-1111-4111-8111-111111111111';
+    const docId = '22222222-2222-4222-8222-222222222222';
+    const h1 = sha256CanonicalBatchOps([
+      {
+        kind: 'CREATE',
+        object: {
+          id: objId,
+          documentId: docId,
+          type: 'RECT',
+          x: -0,
+          y: 12,
+          width: 100,
+          height: 80,
+          rotation: 0,
+          zIndex: 1,
+          props: { strokeWidth: 2, fill: '#FCE7F3', stroke: '#111837' },
+          version: 1,
+          deletedAt: null,
+        },
+      },
+    ]);
+    const h2 = sha256CanonicalBatchOps([
+      {
+        kind: 'CREATE',
+        object: {
+          id: objId,
+          documentId: docId,
+          type: 'RECT',
+          x: 0,
+          y: 12,
+          width: 100,
+          height: 80,
+          rotation: 0,
+          zIndex: 1,
+          props: { stroke: '#111837', fill: '#FCE7F3', strokeWidth: 2 },
+          version: 1,
+          deletedAt: null,
+        },
+      },
+    ]);
+    const hDiff = sha256CanonicalBatchOps([
+      {
+        kind: 'CREATE',
+        object: {
+          id: objId,
+          documentId: docId,
+          type: 'RECT',
+          x: 0.001,
+          y: 12,
+          width: 100,
+          height: 80,
+          rotation: 0,
+          zIndex: 1,
+          props: { stroke: '#111837', fill: '#FCE7F3', strokeWidth: 2 },
+          version: 1,
+          deletedAt: null,
+        },
+      },
+    ]);
+    expect(h1).toMatch(/^[0-9a-f]{64}$/);
+    expect(h1).toBe(h2);
+    expect(hDiff).not.toBe(h1);
   });
 });

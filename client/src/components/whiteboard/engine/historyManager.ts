@@ -149,6 +149,28 @@ export function markObjectsSuperseded(
   };
 }
 
+/** Returns every object ID currently referenced by local undo or redo entries. */
+export function getHistoryObjectIds(history: HistoryState): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of history.undoStack) {
+    for (const op of entry.forwardOps) {
+      ids.add(op.kind === 'CREATE' ? op.object.id : op.objectId);
+    }
+    for (const op of entry.inverseOps) {
+      ids.add(op.kind === 'CREATE' ? op.object.id : op.objectId);
+    }
+  }
+  for (const entry of history.redoStack) {
+    for (const op of entry.forwardOps) {
+      ids.add(op.kind === 'CREATE' ? op.object.id : op.objectId);
+    }
+    for (const op of entry.inverseOps) {
+      ids.add(op.kind === 'CREATE' ? op.object.id : op.objectId);
+    }
+  }
+  return ids;
+}
+
 /**
  * Re-binds history ops to each object's live `version` right before dispatching.
  * - Converts redo `CREATE` for an existing soft-deleted row into `RESTORE` (preserving UUID).

@@ -169,10 +169,10 @@ describe('WhiteboardPage persistence, history & standardized shortcuts (6C final
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.getByRole('button', { name: 'Select (V)' })).toHaveAttribute('aria-pressed', 'true');
 
-    // Delta sync button calls transport.loadSnapshot with current revision (0)
+    // Delta sync button calls transport.loadSnapshot with current revision (0) and AbortSignal
     fireEvent.click(screen.getByRole('button', { name: 'Sync latest changes' }));
     await waitFor(() => {
-      expect(snapSpy).toHaveBeenCalledWith(0);
+      expect(snapSpy).toHaveBeenCalledWith(0, expect.any(AbortSignal));
     });
 
     // Grid toggle persists for writers; viewport saves locally

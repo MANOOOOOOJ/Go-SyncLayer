@@ -1,11 +1,13 @@
 import {
   SYNC_LIMITS,
+  getUtf8ByteLength,
   type ApplyCanvasOpsRequestDTO,
   type ApplyCanvasOpsResponseDTO,
   type CanvasOp,
 } from '@synclayer/shared';
 import { ApiClientError } from '../../../services/api';
 import type { CanvasTransport } from '../../../services/documentService';
+import { CanvasTransportError } from './syncTransport';
 
 export type SaveStatus =
   | 'saved'
@@ -40,7 +42,7 @@ export interface AutosaveQueueOptions {
   onFatalError?: (status: SaveStatus, message: string, batch: ApplyCanvasOpsRequestDTO) => void;
 }
 
-const BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000] as const;
+const BACKOFF_MS = SYNC_LIMITS.SYNC_RETRY_BACKOFF_MS;
 
 function makeBatchId(): string {
   return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -167,6 +169,7 @@ export class AutosaveQueue {
 
   private pendingOps: CanvasOp[] = [];
   private inFlightBatch: ApplyCanvasOpsRequestDTO | null = null;
+  private outcomeUnknown = false;
   private isSending = false;
   private disposed = false;
 
@@ -212,6 +215,14 @@ export class AutosaveQueue {
       for (const op of this.inFlightBatch.ops) ids.add(getOpTargetId(op));
     }
     return ids;
+  }
+
+  getInFlightBatchId(): string | null {
+    return this.inFlightBatch?.clientBatchId ?? null;
+  }
+
+  isOutcomeUnknown(): boolean {
+    return this.outcomeUnknown;
   }
 
   enqueue(ops: readonly CanvasOp[]): void {
@@ -339,7 +350,7 @@ export class AutosaveQueue {
 
     while (this.pendingOps.length > 0 && batchOps.length < this.maxOpsPerBatch) {
       const candidate = this.pendingOps[0]!;
-      const candidateBytes = JSON.stringify(candidate).length + 2;
+      const candidateBytes = getUtf8ByteLength(JSON.stringify(candidate)) + 2;
       if (batchOps.length > 0 && approxBytes + candidateBytes > this.maxBatchBytes) {
         break;
       }
@@ -366,6 +377,7 @@ export class AutosaveQueue {
       if (this.disposed) return;
 
       this.inFlightBatch = null;
+      this.outcomeUnknown = false;
       this.isSending = false;
       this.retryAttempt = 0;
       this.lastError = null;
@@ -384,7 +396,36 @@ export class AutosaveQueue {
       if (this.disposed) return;
       this.isSending = false;
 
-      if (err instanceof ApiClientError) {
+      if (err instanceof CanvasTransportError) {
+        if (!err.retryable) {
+          this.outcomeUnknown = false;
+          if (err.code === 'SESSION_REVOKED') {
+            this.setStatus('auth_error', 'Session expired. Sign in again to save your edits.');
+            this.onFatalError?.('auth_error', err.message, batch);
+            return;
+          }
+          if (
+            err.code === 'FORBIDDEN' ||
+            err.code === 'WORKSPACE_ARCHIVED' ||
+            err.code === 'WORKSPACE_NOT_FOUND'
+          ) {
+            this.setStatus(
+              'read_only_error',
+              err.code === 'WORKSPACE_ARCHIVED'
+                ? 'Workspace was archived. Local edits are preserved on screen only.'
+                : 'Editing permission changed. Local edits cannot be saved.',
+            );
+            this.onFatalError?.('read_only_error', err.message, batch);
+            return;
+          }
+          this.setStatus('error', err.message || 'Server rejected an invalid edit batch.');
+          this.onFatalError?.('error', err.message, batch);
+          return;
+        }
+        // ACK_TIMEOUT: outcomeUnknown stays true while retrying sequentially with SAME clientBatchId & payload.
+        this.outcomeUnknown = err.outcomeUnknown;
+      } else if (err instanceof ApiClientError) {
+        this.outcomeUnknown = false;
         if (err.status === 401) {
           this.setStatus('auth_error', 'Session expired. Sign in again to save your edits.');
           this.onFatalError?.('auth_error', err.message, batch);
@@ -405,15 +446,19 @@ export class AutosaveQueue {
           this.onFatalError?.('error', err.message, batch);
           return;
         }
+      } else {
+        this.outcomeUnknown = false;
       }
 
-      // Transient network error, timeout, 429, or 5xx: keep SAME clientBatchId & backoff.
+      // Transient network error, ACK_TIMEOUT, 429, or 5xx: keep SAME clientBatchId & payload with backoff.
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       const delay = BACKOFF_MS[Math.min(this.retryAttempt, BACKOFF_MS.length - 1)]!;
       this.retryAttempt += 1;
-      const message = isOffline
-        ? 'Offline — edits kept locally and will retry when reconnected.'
-        : 'Save interrupted — retrying with the same batch ID.';
+      const message = this.outcomeUnknown
+        ? 'Save confirmation delayed — retrying safely with the same batch ID.'
+        : isOffline
+          ? 'Offline — edits kept locally and will retry when reconnected.'
+          : 'Save interrupted — retrying with the same batch ID.';
       this.setStatus(isOffline ? 'offline' : 'retrying', message);
 
       this.clearRetryTimer();

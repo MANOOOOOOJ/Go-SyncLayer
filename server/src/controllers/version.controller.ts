@@ -12,7 +12,9 @@ import {
   listBoardVersions,
   restoreBoardVersion,
 } from '../services/version.service.js';
+import { broadcastCanvasSyncRequired } from '../socket/realtimeBus.js';
 import { AppError } from '../utils/AppError.js';
+import { logger } from '../utils/logger.js';
 
 function getIds(req: Request): { workspaceId: string; docId: string } {
   const workspaceId = req.params.id;
@@ -75,5 +77,22 @@ export const restoreBoardVersionController: RequestHandler = async (req, res) =>
     req.workspace.isArchived,
     req.body,
   );
+
+  // Best-effort post-commit notification so collaborators perform full restore reconciliation.
+  if (!data.noOp) {
+    try {
+      broadcastCanvasSyncRequired({
+        documentId: data.document.id,
+        serverRevision: data.document.revision,
+        reason: 'VERSION_RESTORED',
+      });
+    } catch (err) {
+      logger.error('Failed to broadcast VERSION_RESTORED signal', {
+        documentId: data.document.id,
+        message: err instanceof Error ? err.message : 'Unknown error',
+      });
+    }
+  }
+
   res.json({ ok: true, data } satisfies ApiSuccess<RestoreBoardVersionResponseDTO>);
 };

@@ -1,27 +1,37 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CANVAS_SYNC_REQUIRED_REASONS,
   COMMENT_REACTIONS,
   STARTER_TEMPLATES,
+  SYNC_LIMITS,
   TEMPLATE_BLUEPRINTS,
   VERSION_LIMITS,
+  areNormalizedCreateIntentsEqual,
   boardVersionSnapshotSchema,
+  buildCompactReceipt,
+  canonicalJSON,
+  canonicalizeBatchOpsPayload,
   canvasObjectPropsSchema,
   canvasOpSchema,
   canvasOpsBatchSchema,
+  canvasOpsPayloadSchema,
   changePasswordSchema,
   createCommentSchema,
   createVersionSchema,
   cursorMovePayloadSchema,
   documentQuerySchema,
   exploreQuerySchema,
+  getUtf8ByteLength,
   hasWorkspacePermission,
   imagePropsSchema,
   invitationTokenBodySchema,
+  isCompactReceipt,
   listCommentsQuerySchema,
   listWorkspacesQuerySchema,
   presenceStatusPayloadSchema,
   registerSchema,
   restoreVersionSchema,
+  serializeReceiptWithBound,
   strokePreviewPayloadSchema,
   toggleReactionSchema,
   transferOwnershipSchema,
@@ -644,5 +654,249 @@ describe('@synclayer/shared contracts', () => {
         items: [{ objectId: objId, x: 0, y: 0, room: 'document:other' }],
       }).success,
     ).toBe(false);
+  });
+
+  it('validates Phase 7C.1 strict canvas:ops schema, canonical JSON, CREATE equivalence, and receipt bounds', () => {
+    const docId = '22222222-2222-4222-8222-222222222222';
+    const objId = '11111111-1111-4111-8111-111111111111';
+    const batchId = '33333333-3333-4333-8333-333333333333';
+    const actorId = '44444444-4444-4444-8444-444444444444';
+    const otherUserId = '55555555-5555-4555-8555-555555555555';
+
+    expect(SYNC_LIMITS.MAX_OPS_PAYLOAD_BYTES).toBe(512_000);
+    expect(SYNC_LIMITS.MAX_RECEIPT_RESPONSE_BYTES).toBe(600_000);
+    expect(SYNC_LIMITS.IDEMPOTENCY_TTL_HOURS).toBe(24);
+    expect(SYNC_LIMITS.FOREGROUND_SYNC_INTERVAL_MS).toBe(30_000);
+    expect(SYNC_LIMITS.MAX_BUFFERED_REVISIONS).toBe(32);
+    expect(SYNC_LIMITS.MAX_BUFFERED_REVISION_BYTES).toBe(2_000_000);
+    expect(SYNC_LIMITS.BUFFER_STALE_MS).toBe(3_000);
+    expect(SYNC_LIMITS.SYNC_RETRY_BACKOFF_MS).toEqual([1000, 2000, 4000, 8000, 30_000]);
+    expect(CANVAS_SYNC_REQUIRED_REASONS).toEqual([
+      'VERSION_RESTORED',
+      'DOCUMENT_UPDATED',
+      'BATCH_TOO_LARGE',
+    ]);
+
+    const createOp = {
+      kind: 'CREATE' as const,
+      object: {
+        id: objId,
+        documentId: docId,
+        type: 'RECT' as const,
+        x: 100,
+        y: 120,
+        width: 200,
+        height: 150,
+        rotation: -0,
+        zIndex: 2,
+        props: {
+          strokeWidth: 2,
+          fill: '#FCE7F3',
+          stroke: '#111837',
+          opacity: undefined,
+        },
+        version: 1,
+        deletedAt: null,
+      },
+    };
+
+    // Strict canvas:ops socket payload accepts valid batch and rejects spoofed fields
+    expect(
+      canvasOpsPayloadSchema.safeParse({
+        documentId: docId,
+        clientBatchId: batchId,
+        baseRevision: 4,
+        ops: [createOp],
+      }).success,
+    ).toBe(true);
+    for (const extra of [
+      { userId: actorId },
+      { workspaceId: otherUserId },
+      { actorId },
+      { role: 'OWNER' },
+      { revision: 99 },
+    ]) {
+      expect(
+        canvasOpsPayloadSchema.safeParse({
+          documentId: docId,
+          clientBatchId: batchId,
+          baseRevision: 4,
+          ops: [createOp],
+          ...extra,
+        }).success,
+      ).toBe(false);
+    }
+
+    // canonicalJSON recursively sorts keys, omits undefined, preserves null & array order, normalizes -0 -> 0
+    expect(canonicalJSON({ b: 1, a: { z: null, y: undefined, x: -0 } })).toBe(
+      '{"a":{"x":0,"z":null},"b":1}',
+    );
+    expect(canonicalJSON([2, 1, undefined])).toBe('[2,1,null]');
+    expect(() => canonicalJSON(Number.NaN)).toThrow(TypeError);
+    expect(() => canonicalJSON(Number.POSITIVE_INFINITY)).toThrow(TypeError);
+
+    // canonicalizeBatchOpsPayload excludes baseRevision and ignores object key order
+    const reordered = canonicalizeBatchOpsPayload([
+      {
+        kind: 'CREATE',
+        object: {
+          ...createOp.object,
+          rotation: 0,
+          props: { stroke: '#111837', fill: '#FCE7F3', strokeWidth: 2 },
+        },
+      },
+    ]);
+    expect(canonicalizeBatchOpsPayload([createOp])).toBe(reordered);
+
+    // CREATE normalized equivalence (D1): exact match passes; ANY material difference fails
+    const matchingExisting = {
+      documentId: docId,
+      type: 'RECT' as const,
+      x: 100,
+      y: 120,
+      width: 200,
+      height: 150,
+      rotation: 0,
+      zIndex: 2,
+      props: { fill: '#FCE7F3', stroke: '#111837', strokeWidth: 2 },
+      version: 1,
+      createdById: actorId,
+      deletedAt: null,
+    };
+    expect(areNormalizedCreateIntentsEqual(createOp, matchingExisting, docId, actorId)).toBe(true);
+    // Tiny coordinate delta must NOT be coerced into equivalence
+    expect(
+      areNormalizedCreateIntentsEqual(createOp, { ...matchingExisting, x: 100.001 }, docId, actorId),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(createOp, { ...matchingExisting, version: 2 }, docId, actorId),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(
+        createOp,
+        { ...matchingExisting, createdById: otherUserId },
+        docId,
+        actorId,
+      ),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(
+        createOp,
+        { ...matchingExisting, deletedAt: '2026-12-30T00:00:00.000Z' },
+        docId,
+        actorId,
+      ),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(
+        createOp,
+        { ...matchingExisting, documentId: otherUserId },
+        docId,
+        actorId,
+      ),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(
+        createOp,
+        { ...matchingExisting, type: 'CIRCLE' },
+        docId,
+        actorId,
+      ),
+    ).toBe(false);
+    expect(
+      areNormalizedCreateIntentsEqual(
+        createOp,
+        { ...matchingExisting, props: { fill: '#EDE9FE', stroke: '#111837', strokeWidth: 2 } },
+        docId,
+        actorId,
+      ),
+    ).toBe(false);
+
+    // Array order matters (FREEHAND points [0, 0, 10, 20] !== [10, 20, 0, 0])
+    const lineCreate = {
+      kind: 'CREATE' as const,
+      object: {
+        ...createOp.object,
+        type: 'FREEHAND' as const,
+        props: { stroke: '#111837', strokeWidth: 2, points: [0, 0, 10, 20] },
+      },
+    };
+    const swappedLine = {
+      ...matchingExisting,
+      type: 'FREEHAND' as const,
+      props: { stroke: '#111837', strokeWidth: 2, points: [10, 20, 0, 0] },
+    };
+    expect(areNormalizedCreateIntentsEqual(lineCreate, swappedLine, docId, actorId)).toBe(false);
+
+    // UTF-8 byte length accurately accounts for multi-byte emojis
+    expect(getUtf8ByteLength('🎉')).toBe(4);
+    expect(getUtf8ByteLength('🎉')).toBeGreaterThan('🎉'.length);
+
+    // Enforced receipt byte cap downgrades oversized responses to compact receipt
+    const smallResponse = {
+      clientBatchId: batchId,
+      documentRevision: 5,
+      appliedObjects: [
+        {
+          ...matchingExisting,
+          id: objId,
+          revision: 5,
+          updatedById: actorId,
+          updatedAt: '2026-12-30T00:00:00.000Z',
+        },
+      ],
+      rejected: [],
+      replayed: false,
+    };
+    const smallSerialized = serializeReceiptWithBound(smallResponse);
+    expect(smallSerialized.compact).toBe(false);
+    expect(smallSerialized.byteLength).toBeLessThanOrEqual(SYNC_LIMITS.MAX_RECEIPT_RESPONSE_BYTES);
+
+    const hugeText = 'x'.repeat(350_000);
+    const hugeResponse = {
+      clientBatchId: batchId,
+      documentRevision: 6,
+      appliedObjects: [
+        {
+          ...matchingExisting,
+          id: objId,
+          type: 'TEXT' as const,
+          props: { text: hugeText, fill: '#111837', fontSize: 16 },
+          revision: 6,
+          updatedById: actorId,
+          updatedAt: '2026-12-30T00:00:00.000Z',
+        },
+      ],
+      rejected: [
+        {
+          objectId: otherUserId,
+          reason: 'VERSION_CONFLICT' as const,
+          message: 'Object modified',
+          serverObject: {
+            ...matchingExisting,
+            id: otherUserId,
+            type: 'TEXT' as const,
+            props: { text: hugeText, fill: '#111837', fontSize: 16 },
+            revision: 6,
+            updatedById: actorId,
+            updatedAt: '2026-12-30T00:00:00.000Z',
+          },
+        },
+      ],
+      replayed: false,
+    };
+    const hugeSerialized = serializeReceiptWithBound(hugeResponse);
+    expect(hugeSerialized.compact).toBe(true);
+    expect(hugeSerialized.byteLength).toBeLessThanOrEqual(SYNC_LIMITS.MAX_RECEIPT_RESPONSE_BYTES);
+    const parsedCompact = JSON.parse(hugeSerialized.json);
+    expect(isCompactReceipt(parsedCompact)).toBe(true);
+    expect(isCompactReceipt(smallResponse)).toBe(false);
+    expect(buildCompactReceipt(hugeResponse)).toEqual({
+      compact: true,
+      clientBatchId: batchId,
+      documentRevision: 6,
+      appliedObjectIds: [objId],
+      rejected: [{ objectId: otherUserId, reason: 'VERSION_CONFLICT', message: 'Object modified' }],
+    });
   });
 });

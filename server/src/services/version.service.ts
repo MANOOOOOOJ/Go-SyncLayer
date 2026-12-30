@@ -316,6 +316,20 @@ export async function createManualVersion(
 
   const db = getPrismaClient();
   return db.$transaction(async (tx) => {
+    // Level 1: Lock parent workspace FOR SHARE first (strict DAG: workspaces -> canvas_documents -> workspace_assets).
+    const lockedWs = await tx.$queryRaw<Array<{ is_archived: boolean }>>`
+      SELECT "is_archived"
+      FROM "public"."workspaces"
+      WHERE "id" = ${workspaceId}::uuid
+      FOR SHARE
+    `;
+    const ws = lockedWs[0];
+    if (!ws) {
+      throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    }
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+
+    // Level 2: Lock parent document row FOR UPDATE.
     const lockedDocs = await tx.$queryRaw<
       Array<{ id: string; title: string; revision: number; grid_enabled: boolean }>
     >`
@@ -401,6 +415,20 @@ export async function restoreBoardVersion(
 
   const db = getPrismaClient();
   return db.$transaction(async (tx) => {
+    // Level 1: Lock parent workspace FOR SHARE first (strict DAG: workspaces -> canvas_documents -> workspace_assets).
+    const lockedWs = await tx.$queryRaw<Array<{ is_archived: boolean }>>`
+      SELECT "is_archived"
+      FROM "public"."workspaces"
+      WHERE "id" = ${workspaceId}::uuid
+      FOR SHARE
+    `;
+    const ws = lockedWs[0];
+    if (!ws) {
+      throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    }
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+
+    // Level 2: Lock parent document row FOR UPDATE.
     const lockedDocs = await tx.$queryRaw<
       Array<{ id: string; title: string; revision: number; grid_enabled: boolean }>
     >`

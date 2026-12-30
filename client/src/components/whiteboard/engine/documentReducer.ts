@@ -146,6 +146,13 @@ export type DocumentAction =
       protectedIds?: ReadonlySet<string>;
       versionUpdates?: Record<string, number>;
       preserveRevisionMonotonic?: boolean;
+      onlyIfNewerVersion?: boolean;
+      advanceRevision?: boolean;
+    }
+  | {
+      type: 'REPLACE_MERGED';
+      objectsById: Record<string, CanvasObjectDTO>;
+      revision: number;
     };
 
 export function documentReducer(state: DocumentState, action: DocumentAction): DocumentState {
@@ -155,13 +162,25 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
   if (action.type === 'APPLY_OPS') {
     return applyCanvasOpsToState(state, action.ops, action.source);
   }
+  if (action.type === 'REPLACE_MERGED') {
+    return {
+      objectsById: action.objectsById,
+      zOrder: computeZOrder(action.objectsById),
+      revision: action.revision,
+      localEditCount: state.localEditCount,
+    };
+  }
 
-  // APPLY_SERVER_OBJECTS: applies server acks, conflict resolutions, or delta sync tombstones
-  // without clobbering objects that still have newer unacknowledged local edits.
+  // APPLY_SERVER_OBJECTS: applies server acks, conflict resolutions, remote broadcasts,
+  // or delta sync tombstones without clobbering protected pending edits or newer versions.
   const nextMap: Record<string, CanvasObjectDTO> = { ...state.objectsById };
   let changed = false;
   for (const srvObj of action.objects) {
     if (action.protectedIds?.has(srvObj.id)) continue;
+    const existing = nextMap[srvObj.id];
+    if (action.onlyIfNewerVersion && existing && srvObj.version < existing.version) {
+      continue;
+    }
     nextMap[srvObj.id] = srvObj;
     changed = true;
   }
@@ -177,9 +196,11 @@ export function documentReducer(state: DocumentState, action: DocumentAction): D
   }
 
   const nextRevision =
-    action.preserveRevisionMonotonic === false
-      ? action.revision
-      : Math.max(state.revision, action.revision);
+    action.advanceRevision === false
+      ? state.revision
+      : action.preserveRevisionMonotonic === false
+        ? action.revision
+        : Math.max(state.revision, action.revision);
 
   if (!changed && nextRevision === state.revision) return state;
 

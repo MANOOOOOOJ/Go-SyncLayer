@@ -311,8 +311,12 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       } as never);
       expect((await spoofErr).code).toBe('INVALID_PAYLOAD');
 
-      // Reserved Phase 7C event explicitly refused
-      const opsAck = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      // Phase 7C.2: canvas:ops is enabled — invalid payload, spoofed fields & GUEST writes must be rejected cleanly.
+      const invalidOpsAck = await new Promise<{
+        ok: boolean;
+        error?: string;
+        retryable?: boolean;
+      }>((resolve) => {
         sOutsider.emit(
           'canvas:ops',
           {
@@ -324,7 +328,87 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
           resolve,
         );
       });
-      expect(opsAck).toEqual({ ok: false, error: 'EVENT_NOT_ENABLED' });
+      expect(invalidOpsAck.ok).toBe(false);
+      expect(invalidOpsAck.error).toBe('INVALID_PAYLOAD');
+      expect(invalidOpsAck.retryable).toBe(false);
+
+      const spoofedOpsAck = await new Promise<{
+        ok: boolean;
+        error?: string;
+        retryable?: boolean;
+      }>((resolve) => {
+        sOutsider.emit(
+          'canvas:ops',
+          {
+            documentId: publicDocId,
+            clientBatchId: '11111111-1111-4111-8111-111111111111',
+            baseRevision: 0,
+            userId: ownerId,
+            ops: [
+              {
+                kind: 'DELETE',
+                objectId: '22222222-2222-4222-8222-222222222222',
+                baseVersion: 1,
+              },
+            ],
+          } as never,
+          resolve,
+        );
+      });
+      expect(spoofedOpsAck.ok).toBe(false);
+      expect(spoofedOpsAck.error).toBe('INVALID_PAYLOAD');
+
+      const guestWriteAck = await new Promise<{
+        ok: boolean;
+        error?: string;
+        retryable?: boolean;
+      }>((resolve) => {
+        sOutsider.emit(
+          'canvas:ops',
+          {
+            documentId: publicDocId,
+            clientBatchId: '11111111-1111-4111-8111-111111111111',
+            baseRevision: 0,
+            ops: [
+              {
+                kind: 'DELETE',
+                objectId: '22222222-2222-4222-8222-222222222222',
+                baseVersion: 1,
+              },
+            ],
+          },
+          resolve,
+        );
+      });
+      expect(guestWriteAck.ok).toBe(false);
+      expect(guestWriteAck.error).toBe('FORBIDDEN');
+      expect(guestWriteAck.retryable).toBe(false);
+
+      const notInDocAck = await new Promise<{
+        ok: boolean;
+        error?: string;
+        retryable?: boolean;
+      }>((resolve) => {
+        sOutsider.emit(
+          'canvas:ops',
+          {
+            documentId: '99999999-9999-4999-8999-999999999999',
+            clientBatchId: '11111111-1111-4111-8111-111111111111',
+            baseRevision: 0,
+            ops: [
+              {
+                kind: 'DELETE',
+                objectId: '22222222-2222-4222-8222-222222222222',
+                baseVersion: 1,
+              },
+            ],
+          },
+          resolve,
+        );
+      });
+      expect(notInDocAck.ok).toBe(false);
+      expect(notInDocAck.error).toBe('NOT_IN_DOCUMENT');
+      expect(notInDocAck.retryable).toBe(true);
 
       // Phase 7B: GUEST is forbidden from broadcasting cursors even on PUBLIC docs
       const cursorForbidden = waitForEvent<{ code: string; refEvent?: string }>(

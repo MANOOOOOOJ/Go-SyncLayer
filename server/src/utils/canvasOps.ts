@@ -1,10 +1,13 @@
-import type {
-  ApplyCanvasOpsResponseDTO,
-  CanvasDocumentDTO,
-  CanvasObjectDTO,
-  CanvasObjectProps,
-  CanvasObjectType,
-  CanvasViewport,
+import { createHash } from 'node:crypto';
+import {
+  canonicalizeBatchOpsPayload,
+  type ApplyCanvasOpsResponseDTO,
+  type CanvasDocumentDTO,
+  type CanvasObjectDTO,
+  type CanvasObjectProps,
+  type CanvasObjectType,
+  type CanvasOp,
+  type CanvasViewport,
 } from '@synclayer/shared';
 
 export interface CanvasDocumentRow {
@@ -117,6 +120,14 @@ export function buildBatchActivityMeta(
     280,
   );
   return { action, summary };
+}
+
+/**
+ * Deterministic SHA-256 hex digest of `canonicalJSON({ ops })`.
+ * Excludes `baseRevision` (advisory telemetry metadata); per-op `baseVersion` values remain hashed.
+ */
+export function sha256CanonicalBatchOps(ops: readonly CanvasOp[]): string {
+  return createHash('sha256').update(canonicalizeBatchOpsPayload(ops), 'utf8').digest('hex');
 }
 
 interface CacheEntry {
