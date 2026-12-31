@@ -10,15 +10,15 @@ A full-stack, real-time collaborative workspace and whiteboard platform built wi
 ![Express](https://img.shields.io/badge/Express-5-111827?style=flat-square&logo=express&logoColor=white)
 ![Socket.IO](https://img.shields.io/badge/Socket.IO-4-010101?style=flat-square&logo=socket.io&logoColor=white)
 ![Prisma](https://img.shields.io/badge/Prisma-7-2D3748?style=flat-square&logo=prisma&logoColor=white)
-![Deployment](https://img.shields.io/badge/Production%20Deploy-Pending%20(Phase%208D)-F59E0B?style=flat-square)
+![Deployment](https://img.shields.io/badge/Production%20Deploy-Blocked%20on%20Prod%20Migrations-F59E0B?style=flat-square)
 
-> **Project Status:** Application implementation, real-time collaboration engine, resilience hardening, same-origin hosting configuration, and deployment runbook are **committed and published** on the private repository `MANOOOOOOJ/Go-SyncLayer` (`feat/phase-6-whiteboard` at **`884e6e1`**). **This `README.md` revision is modified locally and awaiting commit/push.** **Production Neon provisioning, migrations, and live Render deployment (Phase 8D) are pending.**
+> **Project Status:** Application implementation, real-time collaboration engine (including Socket.IO HTTP polling fix `707b1a6`), Render Free `20s`/`25s` shutdown alignment (`96784ab`), local Windows launcher (`go-syncLayer.bat`, `92f450d`), and deployment runbook are **committed and published** on the private repository `MANOOOOOOJ/Go-SyncLayer` (`feat/phase-6-whiteboard`). Standalone Neon production project **`synclayer-prod`** (`ap-southeast-1`, Postgres 18, Managed Better Auth disabled) is created with **`0` tables** awaiting migration execution, and the Render Blueprint preview **passed validation** with zero errors or warnings. **Live Render deployment (Phase 8E) has not yet been executed.**
 
 ---
 
 ## Feature Overview
 
-### Implemented & Operational (`feat/phase-6-whiteboard` @ `884e6e1`)
+### Implemented & Operational (`feat/phase-6-whiteboard` @ `96784ab`)
 
 - **Marketing Landing & Design System:** Responsive landing page, token-driven pastel UI primitives, accessible `MotionConfig` animations, route-level lazy loading, and custom 404 view.
 - **Authentication & Session Security:** Registration, login, logout, profile editing, password change (revokes all sessions), `bcryptjs` password hashing, HTTP-only JWT access cookies + SHA-256 hashed rotating refresh sessions (`familyId` reuse detection), strict JWT claim validation, Origin/CSRF protection, Helmet CSP, and rate limiting.
@@ -41,14 +41,14 @@ A full-stack, real-time collaborative workspace and whiteboard platform built wi
   - Throttled ephemeral live cursors (`cursor:move`), freehand stroke previews, drag previews, and transform previews bypassing PostgreSQL.
   - Authoritative operation broadcasting, revision-ordered reconciliation (`highestObservedRevision` vs contiguous `lastSyncedRevision`), bounded out-of-order buffering, `35s` ack timeouts, explicit `SERVER_DRAINING` handling, offline/refocus recovery, recovery snapshot export, and advisory `BroadcastChannel` cross-tab sync.
   - Graceful server drain tracking (`httpDrain`), `/api/health` + `/api/health/ready`, structured JSON sync telemetry, lock-order consistency (`workspaces → canvas_documents → workspace_assets`), and fail-closed `testTargetGuard.ts` isolation for live DB tests.
-- **Production Hosting Readiness (Phase 8A–8C.1):**
-  - Single-origin Express static SPA serving (`SERVE_STATIC_SPA`), strict production environment validation (`TRUST_PROXY`, `COOKIE_SECURE`, HTTPS `CLIENT_ORIGIN`, distinct JWT secrets, production `dotenv` guard), case-insensitive API/Socket.IO path guards, tightened production CSP (`wss:` only), [render.yaml](render.yaml), and [docs/production-deployment.md](docs/production-deployment.md).
+- **Production Hosting Readiness (Phase 8A–8D.3.1):**
+  - Single-origin Express static SPA serving (`SERVE_STATIC_SPA`), strict production environment validation (`TRUST_PROXY`, `COOKIE_SECURE`, HTTPS `CLIENT_ORIGIN`, distinct JWT secrets, production `dotenv` guard), case-insensitive API/Socket.IO path guards, tightened production CSP (`wss:` only), Socket.IO HTTP polling + WebSocket attachment-order fix, Render Free `20s`/`25s` graceful shutdown alignment, [render.yaml](render.yaml), [go-syncLayer.bat](go-syncLayer.bat), and [docs/production-deployment.md](docs/production-deployment.md).
 
 ### Implemented — Requires Configuration (Disabled Until Configured)
 - **Cloudflare R2 Image Storage (`workspace_assets` / `IMAGE`):** The upload API (`multer`), structural header validator, concurrency cap, `R2AssetStorage` / `InMemoryAssetStorage` adapters, and canvas `IMAGE` object support are implemented in code and schema, but **disabled** until all 5 server-only `R2_*` production credentials are configured (upload requests return `503 STORAGE_NOT_CONFIGURED`).
 
-### Pending Production Deployment (Phase 8D)
-- **Live Hosting & Production Database:** Separate Singapore production Neon provisioning, applying the 5 committed migrations via `DIRECT_URL`, configuring Render dashboard secrets, deploying the Render service, and running post-deploy smoke checks have **not** been executed yet.
+### Pending Production Launch (Phase 8D.4–8F)
+- **Database Migrations & Live Render Deploy:** Standalone Neon project `synclayer-prod` is provisioned (`ap-southeast-1`, Postgres 18, `neondb`, Managed Better Auth disabled, `0` tables) and Render Blueprint preview passed with zero errors/warnings. Applying the 5 committed migrations via `DIRECT_URL`, configuring the 5 `sync: false` dashboard variables, deploying the Render service, and running post-deploy smoke tests have **not** been executed yet.
 
 ### Sample / Placeholder UI Currently Retained
 - `NotificationsPage` (`/notifications`) and the dashboard collaborator/activity side panels currently render **explicitly labeled sample data**. Backend `ActivityLog` records are written for workspace mutations, while persisted notification feeds, unread badges, and live Socket.IO notification pushes remain on the roadmap.
@@ -112,8 +112,9 @@ Go-SyncLayer/
 | Category | Status | Scope |
 | :--- | :--- | :--- |
 | **Implemented Locally** | Complete | Full-stack application across monorepo (`shared`, `server`, `client`), 5 Prisma migrations, and automated test suites (`shared`: 1, `client`: 21, `server`: 13 unit/smoke + 9 guarded integration/chaos suites). |
-| **Committed & Published** | Complete (`884e6e1`) | Private GitHub repo `MANOOOOOOJ/Go-SyncLayer`, branch `feat/phase-6-whiteboard` (`13` commits: `ef47641` → `884e6e1`), including Render Blueprint and production runbook. *(This `README.md` edit is local-only and awaiting commit/push.)* |
-| **Production Deployment** | Pending (Phase 8D) | Separate Singapore production Neon project, applying the 5 migrations via `DIRECT_URL`, configuring Render secrets (`sync: false`), deploying the live Render service, and running post-deploy smoke verification. |
+| **Committed & Published** | Complete (`96784ab`) | Private GitHub repo `MANOOOOOOJ/Go-SyncLayer`, branch `feat/phase-6-whiteboard` (`17` commits: `ef47641` → `96784ab`), including Socket.IO polling fix, `go-syncLayer.bat`, updated `README.md`, and Render Free shutdown alignment. |
+| **Neon Production Project** | Provisioned (`0` tables) | Standalone org `synclayer-production` → `synclayer-prod` (`ap-southeast-1`, Postgres 18, `neondb`, Managed Better Auth disabled). Awaiting clean-shell `prisma migrate deploy`. |
+| **Production Deployment** | Blocked on Migrations | Render Blueprint preview passed (zero errors/warnings; no service created yet). Pending 5 migrations, 5 `sync: false` dashboard vars, live Render deploy, and smoke verification. |
 | **Live Object Storage** | Optional / Disabled | Cloudflare R2 adapters are implemented; all 5 `R2_*` variables remain intentionally unset (uploads return `503 STORAGE_NOT_CONFIGURED`). |
 
 ### Verified Milestone History (`feat/phase-6-whiteboard`)
@@ -131,6 +132,7 @@ Go-SyncLayer/
 | Authoritative Canvas Sync | `be436d4` | DB-backed `canvas_op_batches` idempotency, real-time op broadcast, revision reconciliation |
 | Reliability & Hardening | `c6de637` | Graceful drain, lock-order consistency, offline/timeout recovery, sync telemetry, `testTargetGuard.ts` isolation |
 | Production Hosting Prep | `c1112e1`, `884e6e1` | Same-origin SPA hosting, strict prod env/CSP guardrails, `render.yaml`, deterministic retry test, Neon/Render deployment runbook |
+| Polling Fix, Launcher & Free Shutdown | `707b1a6`, `92f450d`, `833b1de`, `96784ab` | Express-before-Engine.IO listener order (restores Socket.IO HTTP polling), `go-syncLayer.bat` Windows launcher, README refresh, Render Free `20s`/`25s` shutdown alignment |
 
 ---
 
@@ -172,6 +174,13 @@ npm run prisma:migrate
 *(Note: `prisma/seed.ts` is currently a skeleton stub that logs a readiness message without inserting demo data. Never run seed scripts against production.)*
 
 ### 4. Start development servers
+On Windows, launch both backend and frontend in separate windows with safety checks, `/api/health/ready`, Socket.IO, and Vite proxy verification via:
+```bat
+go-syncLayer.bat
+go-syncLayer.bat check
+go-syncLayer.bat stop
+```
+Or start cross-platform with npm:
 ```bash
 # Shared watch build, Express/Socket.IO server (port 4000), and Vite dev server (port 5173)
 npm run dev
@@ -214,7 +223,13 @@ Production deployment follows **Option A (single-origin Node.js service on Rende
 - [docs/production-deployment.md](docs/production-deployment.md)
 - [render.yaml](render.yaml)
 
-*Note: Production provisioning, migrations, live secrets, and Render deployment have not been executed yet.*
+*Note: Production provisioning of `synclayer-prod` and Render Blueprint preview are complete; production migrations, live secrets, and Render deployment have not been executed yet.*
+
+### Known Limitations & Security Notes
+- **Render Free & Neon Free:** Single instance (`numInstances: 1`), `0.1 CPU` / `512 MB RAM`, 15-min idle sleep + cold-start latency, `30s` `SIGTERM` window (server drains `20s` / forced exit `25s`), Neon scale-to-zero (`6h` history).
+- **Single-node Socket.IO:** Presence, cursors/previews, and canvas op rate limits are process-local (never scale past 1 instance without Redis Pub/Sub).
+- **Dependency audit (`npm audit`):** `0` vulnerabilities in runtime Express/Socket.IO/React/Konva/pg/auth/Zod/jsPDF/multer/AWS SDK packages; `4` high advisories trace solely to root CLI `prisma@7.10.1` (`mysql2` — unused on PostgreSQL — and `@prisma/config` → `effect`, fix requires semver-major `prisma@8.0.1`, deferred post-launch).
+- **Local offline mode:** `go-syncLayer.bat` runs full-stack local dev against the development `.env` database (refusing production configs); standalone offline DB/storage architecture is deferred to Phase 10.
 
 ---
 

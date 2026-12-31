@@ -163,13 +163,15 @@ describe.skipIf(!runLive)(
     async function startServerInstance() {
       httpDrain = createDrainTracker();
       socketDrain = createDrainTracker();
-      httpServer = http.createServer();
+      // Register Express BEFORE Socket.IO attaches so Engine.IO intercepts /socket.io/* polling.
+      let getConnectedClients = () => 0;
+      app = createApp(() => getConnectedClients(), httpDrain);
+      httpServer = http.createServer(app);
       io = createSocketServer(httpServer, {
         drain: socketDrain,
         sessionRecheckIntervalMs: 60_000,
       });
-      app = createApp(() => io.engine.clientsCount, httpDrain);
-      httpServer.on('request', app);
+      getConnectedClients = () => io.engine.clientsCount;
       await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
       baseUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
     }

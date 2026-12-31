@@ -1,9 +1,10 @@
 # Go-SyncLayer — Production Deployment Runbook (Option A: Single-Origin)
 
-Baseline: `feat/phase-6-whiteboard` (`c1112e1`, Phase 8A committed).  
-Architecture: **one** Node.js service serving the built React SPA (`client/dist`), Express 5 API (`/api/*`), and Socket.IO (`/socket.io/*`) from a single HTTPS origin, backed by a **separate** Neon PostgreSQL production database in Singapore (`sin1`).
+Baseline: `feat/phase-6-whiteboard` (`96784ab`, Phase 8D.3.1 committed).
 
-> **Strict boundary:** This document prepares Phase 8B.1 (Render) and 8B.2 (Neon). Do **not** provision databases, configure live secrets, push branches, run production migrations, or deploy services until explicitly approved.
+Architecture: **one** Node.js service serving the built React SPA (`client/dist`), Express 5 API (`/api/*`), and Socket.IO (`/socket.io/*`) from a single HTTPS origin, backed by standalone Neon production project **`synclayer-prod`** (`synclayer-production` org, `ap-southeast-1`, Postgres 18, `neondb`, Managed Better Auth disabled).
+
+> **Current live state:** `synclayer-prod` is provisioned (`0` tables in `public`, awaiting `prisma migrate deploy`) and the Render Blueprint preview passed validation with zero errors or warnings. Live Render deployment, secrets, and smoke tests have **not** been executed yet.
 
 ---
 
@@ -122,22 +123,18 @@ Safety rules:
 
 ---
 
-## 4. GitHub Repository Connection Requirements
+## 4. GitHub Repository Connection State
 
-Current local state:
-- `git remote -v` is **empty** (no GitHub remote attached yet).
-- Target repository name: **`Go-SyncLayer`** (private or public per owner choice).
-- Intended working branch: **`feat/phase-6-whiteboard`**.
-- [ci.yml](../.github/workflows/ci.yml) currently triggers on `main` (`push` / `pull_request` to `main`).
+Verified live state:
+- Repository: **`MANOOOOOOJ/Go-SyncLayer`** (**Private**, `isPrivate: true`).
+- Remote `origin`: `https://github.com/MANOOOOOOJ/Go-SyncLayer.git`.
+- Published branch: **`feat/phase-6-whiteboard` only** (Render GitHub App connected and scoped to `Go-SyncLayer` and `sunbun`).
+- [ci.yml](../.github/workflows/ci.yml) currently triggers on `main` (`push` / `pull_request` to `main`). Open/merge a PR to `main` later if you want GitHub Actions running automatically on default merges.
 
-Before publishing / connecting Render (when authorized):
-1. Verify no `.env` or secret files are tracked (`git ls-files .env .env.*` must return only `.env.example`).
-2. Confirm clean working tree and expected commit history on `feat/phase-6-whiteboard`.
-3. Create the `Go-SyncLayer` GitHub repository and attach `origin`.
-4. Choose branch strategy:
-   - **Option 1 (direct deploy from working branch):** Push `feat/phase-6-whiteboard` and select `feat/phase-6-whiteboard` in Render Blueprint / Web Service settings.
-   - **Option 2 (CI-gated `main`):** Push `feat/phase-6-whiteboard`, open PR into `main` so [ci.yml](../.github/workflows/ci.yml) runs `typecheck`, unit tests, `prisma:validate`, and `build`, then merge and deploy `main`.
-5. Grant Render GitHub App access only to `Go-SyncLayer`.
+Pre-push checklist:
+1. Verify `git ls-files .env .env.*` returns only `.env.example`.
+2. Confirm clean working tree and expected commit history before pushing.
+3. Keep repository visibility **private** unless separately approved.
 
 ---
 
@@ -160,7 +157,20 @@ Before publishing / connecting Render (when authorized):
 - [ ] `GET /assets/<missing>.js` returns `404` (never SPA HTML); existing `/assets/*` returns `200` with immutable `Cache-Control`.
 - [ ] Response headers include Helmet CSP with `connect-src 'self' wss:` (no `ws:` in production).
 - [ ] Sign up / sign in sets cookies with `HttpOnly; Secure; SameSite=Lax` (verify in browser DevTools, then clean up test account or use a dedicated smoke account).
+- [ ] Socket.IO HTTP polling (`GET /socket.io/?EIO=4&transport=polling`) returns `200` starting with `0{"sid":...}` and follow-up POST `40` + GET returns `44` + `UNAUTHORIZED` (never Express `404`).
 - [ ] Opening a board establishes a same-origin Socket.IO WebSocket upgrade (`101` over `wss://`) and receives live presence.
 - [ ] Attempting an image upload fails gracefully with `503 STORAGE_NOT_CONFIGURED` (R2 disabled).
 - [ ] Verify no secrets appear in Render build/runtime logs.
 - [ ] Note cold-start behavior after Render Free idle sleep (15 min) and confirm `DATABASE_URL` pooler reconnects cleanly.
+
+---
+
+## 6. Operational Limits, Recovery & Troubleshooting
+
+- **Render Free limits:** `0.1 CPU`, `512 MB RAM`, single instance only (`numInstances: 1`), spins down after ~15 minutes of inactivity (first request wakes the container), `30s` `SIGTERM` shutdown window (server drains for `20s`, forces exit at `25s`).
+- **Neon Free limits:** Serverless scale-to-zero (`0.25 ↔ 2 CU`, `6h` point-in-time history retention). Cold wake latency is mitigated by `connect_timeout=30` in `prisma.config.ts` and `connectionTimeoutMillis: 30_000` in `server/src/config/db.ts`.
+- **Single-node Socket.IO:** Presence, ephemeral cursors/previews, and per-user/doc op rate counters are process-local. Never raise `numInstances` above `1` without adding a Redis Pub/Sub adapter and shared limiter store.
+- **Node build failure on Render:** If Render's builder rejects exact patch `NODE_VERSION: "24.16.0"`, change it to `"24"` in `render.yaml` (matches `.nvmrc` and `engines.node`) and re-sync.
+- **Failed migration recovery:** Do **not** run `prisma migrate reset` or manual DDL against production. Inspect `npx prisma migrate status` against `DIRECT_URL` and resolve forward using Neon's `6h` history / backup restore if necessary.
+- **Failed startup due to env validation:** `server/src/config/env.ts` rejects missing `DATABASE_URL`, HTTP/wildcard/trailing-slash `CLIENT_ORIGIN`, `TRUST_PROXY=true`, `COOKIE_SECURE=false`, `COOKIE_SAME_SITE=none` with `SERVE_STATIC_SPA=true`, short/identical JWT secrets, or partial `R2_*` config — fix the variable in Render Dashboard and redeploy.
+- **Client retry safety on restart:** During restarts, new writes return `503 SERVER_DRAINING` (`outcomeUnknown: false`, retryable). Any in-flight op interrupted before commit rolls back atomically in PostgreSQL, and `AutosaveQueue` retries with the same `clientBatchId` backed by `canvas_op_batches` idempotency receipts (24h TTL).
