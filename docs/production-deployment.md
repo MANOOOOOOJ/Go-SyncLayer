@@ -21,10 +21,10 @@ Reuses the existing [render.yaml](../render.yaml) Blueprint without redesign:
 | `buildCommand` | `npm ci --include=dev && npm run build` | Ensures `prisma`, `typescript`, `vite`, and `@types/*` install even though `NODE_ENV=production` is set on the service |
 | `startCommand` | `npm run start -w @synclayer/server` | Starts `node dist/index.js` only — **never** runs migrations or seeds |
 | `healthCheckPath` | `/api/health/ready` | Readiness probe stays accessible during drain |
-| `maxShutdownDelaySeconds` | `50` | Covers server graceful-drain window (`35s` / `40s`) |
+| `Shutdown window` | `30s` platform default | Render Free does not support `maxShutdownDelaySeconds`; server drain / forced-exit defaults are tuned to `20s` / `25s` to finish within Render Free's `30s` `SIGTERM` window |
 
 ### Blueprint Compatibility Verification (before live cutover)
-- Confirm during Render Blueprint preview that `region: singapore`, `plan: free`, `maxShutdownDelaySeconds: 50`, and `NODE_VERSION: "24.16.0"` are accepted without warnings.
+- Confirm during Render Blueprint preview that `region: singapore`, `plan: free`, `numInstances: 1`, and `NODE_VERSION: "24.16.0"` are accepted without warnings (and `maxShutdownDelaySeconds` is omitted on Free).
 - Confirm `dist/index.js` and `client/dist/index.html` are produced by `npm run build` (`server/src/index.ts` resolves `client/dist` relative to `import.meta.url` and fails fast when `SERVE_STATIC_SPA=true` without `index.html`).
 - Confirm **no** Redis service, **no** Cloudflare R2 bucket, and **no** `VITE_*` variables are declared or added.
 
@@ -147,7 +147,7 @@ Before publishing / connecting Render (when authorized):
 1. Publish `Go-SyncLayer` to GitHub (Section 4).
 2. Provision separate production Neon project in Singapore (`sin1`) (Section 3.1).
 3. Run explicit `npx prisma migrate deploy` and `npx prisma migrate status` against production `DIRECT_URL` (Section 3.3). Verify `5` applied migrations and `0` pending.
-4. Create Render Web Service via Blueprint (`render.yaml`), verifying `singapore`, `free`, `numInstances: 1`, `maxShutdownDelaySeconds: 50`, and `NODE_VERSION: "24.16.0"`.
+4. Create Render Web Service via Blueprint (`render.yaml`), verifying `singapore`, `free`, `numInstances: 1`, `NODE_VERSION: "24.16.0"`, and Render Free's `30s` platform shutdown window (server drain `20s` / forced exit `25s`).
 5. Populate the 5 `sync: false` dashboard variables (`CLIENT_ORIGIN`, `DATABASE_URL`, `DIRECT_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`). Keep R2, Redis, and `VITE_*` unset.
 6. Trigger first deploy (note: if Render assigns the hostname on first create, update `CLIENT_ORIGIN` to the exact `https://<service>.onrender.com` URL and redeploy).
 7. Execute the smoke-test checklist below.

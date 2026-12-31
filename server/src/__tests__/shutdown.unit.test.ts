@@ -41,9 +41,73 @@ function createSilentLogger() {
 }
 
 describe('Phase 7D.1 Graceful drain, shutdown ordering, process guards & Socket draining', () => {
-  it('uses 35s drain window and 40s forced exit defaults matching Revision 2', () => {
-    expect(DEFAULT_DRAIN_TIMEOUT_MS).toBe(35_000);
-    expect(DEFAULT_FORCED_EXIT_MS).toBe(40_000);
+  it('uses 20s drain window and 25s forced exit defaults inside Render Free 30s SIGTERM limit', () => {
+    expect(DEFAULT_DRAIN_TIMEOUT_MS).toBe(20_000);
+    expect(DEFAULT_FORCED_EXIT_MS).toBe(25_000);
+    expect(DEFAULT_DRAIN_TIMEOUT_MS).toBeLessThan(DEFAULT_FORCED_EXIT_MS);
+    expect(DEFAULT_FORCED_EXIT_MS - DEFAULT_DRAIN_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
+    expect(DEFAULT_FORCED_EXIT_MS).toBeLessThan(30_000);
+  });
+
+  it('triggers forced exit once when close/disconnect stalls past forcedExitMs and clears timer on clean exit', async () => {
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const exit = vi.fn();
+    const log = createSilentLogger();
+
+    let releaseDisconnect!: () => void;
+    const stalledController = createGracefulShutdownController({
+      httpDrain: createDrainTracker(),
+      socketOpsDrain: createDrainTracker(),
+      closeSocketServer: async () => {},
+      closeHttpServer: async () => {},
+      disconnectDatabase: () =>
+        new Promise<void>((resolve) => {
+          releaseDisconnect = resolve;
+        }),
+      drainTimeoutMs: 20,
+      forcedExitMs: 60,
+      logger: log,
+      exit,
+    });
+
+    const p = stalledController.shutdown('SIGTERM', { exitCode: 0 });
+    // Duplicate shutdown call while stalled must share the same promise.
+    expect(stalledController.shutdown('SIGINT', { exitCode: 1 })).toBe(p);
+
+    await new Promise((r) => setTimeout(r, 110));
+    expect(log.error).toHaveBeenCalledWith(
+      'Forced shutdown deadline reached',
+      expect.objectContaining({ reason: 'SIGTERM', remainingHttp: 0, remainingOps: 0 }),
+    );
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(1);
+
+    // Late resolution after forced exit must clear timer and NEVER invoke exit a second time.
+    releaseDisconnect();
+    await p;
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+
+    // Clean shutdown clears forcedTimer promptly without firing forced error.
+    const cleanExit = vi.fn();
+    const cleanLog = createSilentLogger();
+    const clearCountBefore = clearTimeoutSpy.mock.calls.length;
+    const cleanController = createGracefulShutdownController({
+      httpDrain: createDrainTracker(),
+      socketOpsDrain: createDrainTracker(),
+      closeSocketServer: async () => {},
+      closeHttpServer: async () => {},
+      disconnectDatabase: async () => {},
+      drainTimeoutMs: 20_000,
+      forcedExitMs: 25_000,
+      logger: cleanLog,
+      exit: cleanExit,
+    });
+    await cleanController.shutdown('SIGTERM', { exitCode: 0 });
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearCountBefore);
+    expect(cleanLog.error).not.toHaveBeenCalled();
+    expect(cleanExit).toHaveBeenCalledTimes(1);
+    expect(cleanExit).toHaveBeenCalledWith(0);
   });
 
   it('tracks idempotent enter/release, enforces drain ordering before Prisma disconnect, and deduplicates double signals', async () => {

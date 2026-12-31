@@ -3,8 +3,11 @@
 # Cloudflare R2 and Redis are intentionally NOT provisioned.
 # IMPORTANT: Run `npx prisma migrate deploy` explicitly with production DIRECT_URL
 # before serving traffic. Never run migrations or seeds inside startCommand.
-# Note: Verify `region: singapore`, `plan: free`, `maxShutdownDelaySeconds: 50`,
-# and `NODE_VERSION` are accepted on Blueprint sync before switching live traffic.
+# Note: Verify `region: singapore`, `plan: free`, and `NODE_VERSION` are accepted
+# on Blueprint sync before switching live traffic.
+# Render Free enforces a 30-second platform SIGTERM shutdown window and does not
+# support `maxShutdownDelaySeconds`; server drain/forced-exit defaults are tuned
+# to 20s / 25s to complete within that limit.
 # Keep Redis, Cloudflare R2, VITE_API_URL, and VITE_WS_URL unset.
 
 services:
@@ -17,7 +20,6 @@ services:
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm run start -w @synclayer/server
     healthCheckPath: /api/health/ready
-    maxShutdownDelaySeconds: 50
     envVars:
       - key: NODE_ENV
         value: production

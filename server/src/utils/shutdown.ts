@@ -3,8 +3,11 @@ import { AppError } from './AppError.js';
 import { logger as defaultLogger } from './logger.js';
 import { emitDrainState } from './syncTelemetry.js';
 
-export const DEFAULT_DRAIN_TIMEOUT_MS = 35_000;
-export const DEFAULT_FORCED_EXIT_MS = 40_000;
+// Tuned for Render Free's 30-second SIGTERM window:
+// - 20s to drain already-admitted HTTP & Socket.IO operations
+// - 25s hard forced-exit cap (leaves 5s for listener close + Prisma disconnect and 5s margin before SIGKILL)
+export const DEFAULT_DRAIN_TIMEOUT_MS = 20_000;
+export const DEFAULT_FORCED_EXIT_MS = 25_000;
 
 export interface DrainTracker {
   isDraining(): boolean;
