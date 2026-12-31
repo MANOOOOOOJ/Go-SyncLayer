@@ -223,6 +223,20 @@ export async function deleteWorkspaceAsset(
   const db = getPrismaClient();
 
   const storageKey = await db.$transaction(async (tx) => {
+    // Level 1: Lock parent workspace FOR SHARE and recheck archive state inside the transaction
+    // before acquiring the exclusive workspace_assets lock (acyclic vs canvas_documents -> assets).
+    const lockedWs = await tx.$queryRaw<Array<{ is_archived: boolean }>>`
+      SELECT "is_archived"
+      FROM "public"."workspaces"
+      WHERE "id" = ${workspaceId}::uuid
+      FOR SHARE
+    `;
+    const ws = lockedWs[0];
+    if (!ws) {
+      throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    }
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+
     const locked = await tx.$queryRaw<Array<{ id: string; storage_key: string }>>`
       SELECT "id", "storage_key"
       FROM "public"."workspace_assets"

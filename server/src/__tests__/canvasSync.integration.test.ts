@@ -20,6 +20,12 @@ import {
   runBoundedExpiredReceiptCleanup,
 } from '../services/document.service.js';
 import { createSocketServer, type TypedSocketIOServer } from '../socket/index.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+  getVerifiedDirectPgConnectionString,
+} from './helpers/testTargetGuard.js';
 
 const runLive = env.isDatabaseConfigured && env.isAuthConfigured;
 const ALLOWED_ORIGIN = env.allowedOrigins[0] ?? 'http://localhost:5173';
@@ -95,11 +101,7 @@ function waitForEvent<T>(
 }
 
 function directPgClient(): pg.Client {
-  const u = new URL(process.env.DIRECT_URL || env.DATABASE_URL);
-  if (u.searchParams.get('sslmode') === 'require' && !u.searchParams.has('uselibpqcompat')) {
-    u.searchParams.set('sslmode', 'verify-full');
-  }
-  return new pg.Client({ connectionString: u.toString() });
+  return new pg.Client({ connectionString: getVerifiedDirectPgConnectionString() });
 }
 
 describe.skipIf(!runLive)(
@@ -109,6 +111,7 @@ describe.skipIf(!runLive)(
     const createdUserIds: string[] = [];
     const createdWorkspaceIds: string[] = [];
     const openSockets: ClientSocket[] = [];
+    let guardPassed = false;
 
     let httpServer: http.Server;
     let io: TypedSocketIOServer;
@@ -140,6 +143,8 @@ describe.skipIf(!runLive)(
     }
 
     beforeAll(async () => {
+      assertAllowedTestDatabase();
+      guardPassed = true;
       resetReceiptCleanupCooldown();
       httpServer = http.createServer();
       io = createSocketServer(httpServer, { sessionRecheckIntervalMs: 60_000 });
@@ -156,8 +161,8 @@ describe.skipIf(!runLive)(
       const reg = async (agent: ReturnType<typeof request.agent>, label: string) => {
         const res = await agent.post('/api/auth/register').send({
           name: `P7C ${label}`,
-          email: `p7c-${label}-${suffix}@synclayer-test.local`,
-          password: 'StrongPassword123!',
+          email: createSyntheticTestEmail(`p7c-${label}`),
+          password: getSyntheticTestPassword('primary'),
         });
         expect(res.status).toBe(201);
         const id = res.body.data.user.id as string;
@@ -202,6 +207,8 @@ describe.skipIf(!runLive)(
       for (const s of openSockets) s.disconnect();
       if (io) await new Promise<void>((r) => io.close(() => r()));
       if (httpServer?.listening) await new Promise<void>((r) => httpServer.close(() => r()));
+      resetReceiptCleanupCooldown();
+      if (!guardPassed) return;
       const db = getPrismaClient();
       if (createdWorkspaceIds.length > 0) {
         await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });
@@ -209,7 +216,6 @@ describe.skipIf(!runLive)(
       if (createdUserIds.length > 0) {
         await db.user.deleteMany({ where: { id: { in: createdUserIds } } });
       }
-      resetReceiptCleanupCooldown();
       await disconnectDatabase();
     }, 60_000);
 

@@ -3,8 +3,58 @@ import {
   getUtf8ByteLength,
   type ApplyCanvasOpsRequestDTO,
   type ApplyCanvasOpsResponseDTO,
+  type CanvasObjectDTO,
   type CanvasOp,
 } from '@synclayer/shared';
+
+export interface BoardRecoverySnapshot {
+  format: 'synclayer-board-recovery';
+  schemaVersion: 1;
+  exportedAt: string;
+  workspaceId: string;
+  documentId: string;
+  boardTitle: string;
+  revision: number;
+  gridEnabled: boolean;
+  objects: CanvasObjectDTO[];
+  unsavedPendingOps: CanvasOp[];
+  inFlightBatch: ApplyCanvasOpsRequestDTO | null;
+}
+
+/**
+ * Builds a portable, strictly board-only recovery snapshot JSON object.
+ * Deliberately excludes cookies, tokens, emails, user profiles, and credentials.
+ */
+export function buildBoardRecoverySnapshot(input: {
+  workspaceId: string;
+  documentId: string;
+  boardTitle: string;
+  revision: number;
+  gridEnabled: boolean;
+  objects: readonly CanvasObjectDTO[];
+  pendingOps: readonly CanvasOp[];
+  inFlightBatch: ApplyCanvasOpsRequestDTO | null;
+}): BoardRecoverySnapshot {
+  return {
+    format: 'synclayer-board-recovery',
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    workspaceId: input.workspaceId,
+    documentId: input.documentId,
+    boardTitle: input.boardTitle,
+    revision: input.revision,
+    gridEnabled: input.gridEnabled,
+    objects: input.objects.slice(),
+    unsavedPendingOps: input.pendingOps.slice(),
+    inFlightBatch: input.inFlightBatch
+      ? {
+          clientBatchId: input.inFlightBatch.clientBatchId,
+          baseRevision: input.inFlightBatch.baseRevision,
+          ops: input.inFlightBatch.ops.slice(),
+        }
+      : null,
+  };
+}
 import { ApiClientError } from '../../../services/api';
 import type { CanvasTransport } from '../../../services/documentService';
 import { CanvasTransportError } from './syncTransport';
@@ -25,8 +75,11 @@ export interface QueueSnapshot {
   inFlightCount: number;
   retryAttempt: number;
   lastError: string | null;
+  lastErrorCode: string | null;
   lastSavedAt: string | null;
   hasUnsaved: boolean;
+  outcomeUnknown: boolean;
+  outcomeUnknownSince: number | null;
 }
 
 export interface AutosaveQueueOptions {
@@ -37,12 +90,24 @@ export interface AutosaveQueueOptions {
   maxWaitMs?: number;
   maxOpsPerBatch?: number;
   maxBatchBytes?: number;
+  /** Optional RNG injection (`[0, 1)`) for deterministic jitter tests. */
+  jitterRng?: () => number;
   onStatusChange?: (snapshot: QueueSnapshot) => void;
   onBatchAck: (sentOps: CanvasOp[], response: ApplyCanvasOpsResponseDTO, remainingPendingIds: Set<string>) => void;
   onFatalError?: (status: SaveStatus, message: string, batch: ApplyCanvasOpsRequestDTO) => void;
 }
 
 const BACKOFF_MS = SYNC_LIMITS.SYNC_RETRY_BACKOFF_MS;
+
+export function computeJitteredBackoffMs(
+  baseMs: number,
+  factor: number = SYNC_LIMITS.SYNC_RETRY_JITTER_FACTOR,
+  rng: () => number = Math.random,
+): number {
+  const clamped = Math.max(0, Math.min(0.999999, rng()));
+  const multiplier = 1 - factor + clamped * (2 * factor);
+  return Math.max(100, Math.round(baseMs * multiplier));
+}
 
 function makeBatchId(): string {
   return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -163,6 +228,7 @@ export class AutosaveQueue {
   private readonly maxWaitMs: number;
   private readonly maxOpsPerBatch: number;
   private readonly maxBatchBytes: number;
+  private readonly jitterRng: () => number;
   private readonly onStatusChange?: (snapshot: QueueSnapshot) => void;
   private readonly onBatchAck: AutosaveQueueOptions['onBatchAck'];
   private readonly onFatalError?: AutosaveQueueOptions['onFatalError'];
@@ -170,6 +236,7 @@ export class AutosaveQueue {
   private pendingOps: CanvasOp[] = [];
   private inFlightBatch: ApplyCanvasOpsRequestDTO | null = null;
   private outcomeUnknown = false;
+  private outcomeUnknownSince: number | null = null;
   private isSending = false;
   private disposed = false;
 
@@ -180,6 +247,7 @@ export class AutosaveQueue {
   private status: SaveStatus = 'saved';
   private retryAttempt = 0;
   private lastError: string | null = null;
+  private lastErrorCode: string | null = null;
   private lastSavedAt: string | null = null;
 
   constructor(options: AutosaveQueueOptions) {
@@ -190,6 +258,7 @@ export class AutosaveQueue {
     this.maxWaitMs = options.maxWaitMs ?? SYNC_LIMITS.DB_FLUSH_MAX_WAIT_MS;
     this.maxOpsPerBatch = options.maxOpsPerBatch ?? SYNC_LIMITS.MAX_OPS_PER_BATCH;
     this.maxBatchBytes = options.maxBatchBytes ?? 512_000;
+    this.jitterRng = options.jitterRng ?? Math.random;
     this.onStatusChange = options.onStatusChange;
     this.onBatchAck = options.onBatchAck;
     this.onFatalError = options.onFatalError;
@@ -203,8 +272,24 @@ export class AutosaveQueue {
       inFlightCount,
       retryAttempt: this.retryAttempt,
       lastError: this.lastError,
+      lastErrorCode: this.lastErrorCode,
       lastSavedAt: this.lastSavedAt,
       hasUnsaved: this.pendingOps.length > 0 || inFlightCount > 0,
+      outcomeUnknown: this.outcomeUnknown,
+      outcomeUnknownSince: this.outcomeUnknownSince,
+    };
+  }
+
+  /** Returns pure board operation recovery data (never credentials, tokens, or emails). */
+  getRecoveryPayload(): {
+    pendingOps: CanvasOp[];
+    inFlightBatch: ApplyCanvasOpsRequestDTO | null;
+  } {
+    return {
+      pendingOps: this.pendingOps.slice(),
+      inFlightBatch: this.inFlightBatch
+        ? { ...this.inFlightBatch, ops: this.inFlightBatch.ops.slice() }
+        : null,
     };
   }
 
@@ -247,6 +332,7 @@ export class AutosaveQueue {
       this.status === 'auth_error' ||
       this.status === 'read_only_error' ||
       this.status === 'error' ||
+      this.status === 'offline' ||
       this.retryTimer !== null
     ) {
       return;
@@ -302,11 +388,28 @@ export class AutosaveQueue {
     void this.flushNow();
   }
 
+  handleOffline(): void {
+    if (this.disposed) return;
+    this.clearFlushTimers();
+    this.clearRetryTimer();
+    if (this.pendingOps.length > 0 || this.inFlightBatch) {
+      this.setStatus(
+        'offline',
+        'Offline — edits kept locally and will retry when reconnected.',
+        'OFFLINE',
+      );
+    }
+  }
+
   handleOnline(): void {
     if (this.disposed) return;
     if (this.status === 'offline' || this.status === 'retrying') {
       this.retryAttempt = 0;
-      void this.flushNow();
+      if (this.pendingOps.length > 0 || this.inFlightBatch) {
+        void this.flushNow();
+      } else {
+        this.setStatus('saved', null);
+      }
     }
   }
 
@@ -378,9 +481,11 @@ export class AutosaveQueue {
 
       this.inFlightBatch = null;
       this.outcomeUnknown = false;
+      this.outcomeUnknownSince = null;
       this.isSending = false;
       this.retryAttempt = 0;
       this.lastError = null;
+      this.lastErrorCode = null;
       this.lastSavedAt = new Date().toISOString();
 
       const remainingIds = new Set(this.pendingOps.map(getOpTargetId));
@@ -395,13 +500,26 @@ export class AutosaveQueue {
     } catch (err) {
       if (this.disposed) return;
       this.isSending = false;
+      let isServerDraining = false;
 
       if (err instanceof CanvasTransportError) {
         if (!err.retryable) {
           this.outcomeUnknown = false;
+          this.outcomeUnknownSince = null;
           if (err.code === 'SESSION_REVOKED') {
-            this.setStatus('auth_error', 'Session expired. Sign in again to save your edits.');
+            this.setStatus(
+              'auth_error',
+              'Session expired. Sign in again to save your edits.',
+              err.code,
+            );
             this.onFatalError?.('auth_error', err.message, batch);
+            return;
+          }
+          if (err.code === 'IDEMPOTENCY_KEY_REUSED') {
+            const msg =
+              'A pending batch conflicted with a reused batch ID. Sync the latest board or download a local backup.';
+            this.setStatus('error', msg, err.code);
+            this.onFatalError?.('error', msg, batch);
             return;
           }
           if (
@@ -414,64 +532,113 @@ export class AutosaveQueue {
               err.code === 'WORKSPACE_ARCHIVED'
                 ? 'Workspace was archived. Local edits are preserved on screen only.'
                 : 'Editing permission changed. Local edits cannot be saved.',
+              err.code,
             );
             this.onFatalError?.('read_only_error', err.message, batch);
             return;
           }
-          this.setStatus('error', err.message || 'Server rejected an invalid edit batch.');
+          this.setStatus(
+            'error',
+            err.message || 'Server rejected an invalid edit batch.',
+            err.code,
+          );
           this.onFatalError?.('error', err.message, batch);
           return;
         }
-        // ACK_TIMEOUT: outcomeUnknown stays true while retrying sequentially with SAME clientBatchId & payload.
+        // Distinguish explicit SERVER_DRAINING rejection (outcomeUnknown=false) from ACK_TIMEOUT (true).
+        isServerDraining = err.code === 'SERVER_DRAINING';
         this.outcomeUnknown = err.outcomeUnknown;
+        this.outcomeUnknownSince = err.outcomeUnknown
+          ? (this.outcomeUnknownSince ?? Date.now())
+          : null;
       } else if (err instanceof ApiClientError) {
         this.outcomeUnknown = false;
-        if (err.status === 401) {
-          this.setStatus('auth_error', 'Session expired. Sign in again to save your edits.');
+        this.outcomeUnknownSince = null;
+        if (err.code === 'SERVER_DRAINING' && err.status === 503) {
+          isServerDraining = true;
+        } else if (err.status === 401) {
+          this.setStatus(
+            'auth_error',
+            'Session expired. Sign in again to save your edits.',
+            err.code,
+          );
           this.onFatalError?.('auth_error', err.message, batch);
           return;
-        }
-        if (err.status === 403 || err.status === 409) {
+        } else if (err.code === 'IDEMPOTENCY_KEY_REUSED') {
+          const msg =
+            'A pending batch conflicted with a reused batch ID. Sync the latest board or download a local backup.';
+          this.setStatus('error', msg, err.code);
+          this.onFatalError?.('error', msg, batch);
+          return;
+        } else if (err.status === 403 || err.status === 409) {
           this.setStatus(
             'read_only_error',
             err.code === 'WORKSPACE_ARCHIVED'
               ? 'Workspace was archived. Local edits are preserved on screen only.'
               : 'Editing permission changed. Local edits cannot be saved.',
+            err.code,
           );
           this.onFatalError?.('read_only_error', err.message, batch);
           return;
-        }
-        if (err.status === 400) {
-          this.setStatus('error', err.message || 'Server rejected an invalid edit batch.');
+        } else if (err.status === 400) {
+          this.setStatus(
+            'error',
+            err.message || 'Server rejected an invalid edit batch.',
+            err.code,
+          );
           this.onFatalError?.('error', err.message, batch);
           return;
         }
       } else {
         this.outcomeUnknown = false;
+        this.outcomeUnknownSince = null;
       }
 
-      // Transient network error, ACK_TIMEOUT, 429, or 5xx: keep SAME clientBatchId & payload with backoff.
+      // Transient network error, SERVER_DRAINING, ACK_TIMEOUT, 429, or 5xx:
+      // keep SAME clientBatchId & payload with bounded jittered sequential backoff.
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      const delay = BACKOFF_MS[Math.min(this.retryAttempt, BACKOFF_MS.length - 1)]!;
+      const baseDelay = BACKOFF_MS[Math.min(this.retryAttempt, BACKOFF_MS.length - 1)]!;
+      const delay = computeJitteredBackoffMs(
+        baseDelay,
+        SYNC_LIMITS.SYNC_RETRY_JITTER_FACTOR,
+        this.jitterRng,
+      );
       this.retryAttempt += 1;
-      const message = this.outcomeUnknown
-        ? 'Save confirmation delayed — retrying safely with the same batch ID.'
-        : isOffline
-          ? 'Offline — edits kept locally and will retry when reconnected.'
-          : 'Save interrupted — retrying with the same batch ID.';
-      this.setStatus(isOffline ? 'offline' : 'retrying', message);
+
+      const errorCode = isServerDraining
+        ? 'SERVER_DRAINING'
+        : this.outcomeUnknown
+          ? 'ACK_TIMEOUT'
+          : isOffline
+            ? 'OFFLINE'
+            : 'RETRYING';
+      const message = isServerDraining
+        ? 'Server is restarting — edits kept locally and retrying shortly.'
+        : this.outcomeUnknown
+          ? 'Save confirmation delayed — retrying safely with the same batch ID.'
+          : isOffline
+            ? 'Offline — edits kept locally and will retry when reconnected.'
+            : 'Save interrupted — retrying with the same batch ID.';
+      this.setStatus(isOffline ? 'offline' : 'retrying', message, errorCode);
 
       this.clearRetryTimer();
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
-        void this.flushNow();
-      }, delay);
+      if (!isOffline) {
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = null;
+          void this.flushNow();
+        }, delay);
+      }
     }
   }
 
-  private setStatus(status: SaveStatus, error: string | null): void {
+  private setStatus(
+    status: SaveStatus,
+    error: string | null,
+    errorCode: string | null = null,
+  ): void {
     this.status = status;
     this.lastError = error;
+    this.lastErrorCode = errorCode;
     this.emitStatus();
   }
 

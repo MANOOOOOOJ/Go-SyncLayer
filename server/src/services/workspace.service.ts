@@ -504,6 +504,22 @@ export async function transferWorkspaceOwnership(
 
   const db = getPrismaClient();
   await db.$transaction(async (tx) => {
+    // Level 1: Acquire exclusive workspace lock BEFORE reading or modifying workspace_members.
+    const lockedWs = await tx.$queryRaw<Array<{ owner_id: string; is_archived: boolean }>>`
+      SELECT "owner_id", "is_archived"
+      FROM "public"."workspaces"
+      WHERE "id" = ${workspaceId}::uuid
+      FOR UPDATE
+    `;
+    const ws = lockedWs[0];
+    if (!ws) {
+      throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+    }
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+    if (ws.owner_id !== currentOwnerId) {
+      throw new AppError(409, 'OWNERSHIP_TRANSFER_CONFLICT', 'Ownership could not be transferred.');
+    }
+
     const targetMember = await tx.workspaceMember.findUnique({
       where: {
         workspaceId_userId: { workspaceId, userId: newOwnerUserId },
@@ -519,14 +535,10 @@ export async function transferWorkspaceOwnership(
       );
     }
 
-    // Verify caller still owns this workspace under lock inside the transaction.
-    const claimed = await tx.workspace.updateMany({
-      where: { id: workspaceId, ownerId: currentOwnerId, isArchived: false },
+    await tx.workspace.update({
+      where: { id: workspaceId },
       data: { ownerId: newOwnerUserId },
     });
-    if (claimed.count !== 1) {
-      throw new AppError(409, 'OWNERSHIP_TRANSFER_CONFLICT', 'Ownership could not be transferred.');
-    }
 
     await tx.workspaceMember.update({
       where: { workspaceId_userId: { workspaceId, userId: currentOwnerId } },

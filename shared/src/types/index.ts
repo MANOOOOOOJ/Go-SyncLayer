@@ -45,12 +45,13 @@ export interface PaginatedResponse<T> {
 export type DatabaseHealthState = 'up' | 'down' | 'unconfigured';
 
 export interface HealthStatusDTO {
-  status: 'ok' | 'degraded';
+  status: 'ok' | 'degraded' | 'draining';
   service: string;
   phase: number;
   environment: string;
   uptimeSeconds: number;
   timestamp: string;
+  draining?: boolean;
   realtime: {
     transport: 'socket.io';
     connectedClients: number;
@@ -369,6 +370,7 @@ export type CanvasOpsSocketErrorCode =
   | 'WORKSPACE_ARCHIVED'
   | 'IDEMPOTENCY_KEY_REUSED'
   | 'RATE_LIMITED'
+  | 'SERVER_DRAINING'
   | 'INTERNAL_ERROR';
 
 export interface CanvasOpsAppliedPayload {

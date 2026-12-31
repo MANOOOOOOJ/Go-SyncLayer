@@ -54,9 +54,9 @@ export function LivePresenceBadge({ connectionState, onlineUsers }: LivePresence
       role="group"
       aria-label={`${onlineUsers.length} online`}
       title={summaryTooltip}
-      className="hidden h-8 items-center gap-1.5 rounded-full border border-border-subtle bg-surface/95 px-2 shadow-pill lg:inline-flex"
+      className="inline-flex h-7 items-center gap-1 rounded-full border border-border-subtle bg-surface/95 px-1.5 shadow-pill sm:h-8 sm:gap-1.5 sm:px-2"
     >
-      <div className="flex -space-x-1.5">
+      <div className="hidden -space-x-1.5 lg:flex">
         {visible.map((u) => (
           <span
             key={u.userId}

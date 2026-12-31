@@ -1,8 +1,9 @@
-import type {
-  ApplyCanvasOpsRequestDTO,
-  ApplyCanvasOpsResponseDTO,
-  CanvasOpsAck,
-  CanvasOpsSocketPayload,
+import {
+  SYNC_LIMITS,
+  type ApplyCanvasOpsRequestDTO,
+  type ApplyCanvasOpsResponseDTO,
+  type CanvasOpsAck,
+  type CanvasOpsSocketPayload,
 } from '@synclayer/shared';
 import {
   createRestCanvasTransport,
@@ -43,6 +44,8 @@ export interface HybridCanvasTransportOptions {
  * - Socket `ACK_TIMEOUT` -> throws retryable `CanvasTransportError` with `outcomeUnknown: true`
  *   so `AutosaveQueue` NEVER fires a concurrent REST fallback and instead retries sequentially
  *   after backoff with the exact same `clientBatchId` and payload.
+ * - Socket `SERVER_DRAINING` -> throws retryable `CanvasTransportError` with `outcomeUnknown: false`
+ *   (server explicitly declined admission) and NEVER falls back blindly to the draining REST node.
  * - Non-retryable socket errors (auth, RBAC, archive, validation, payload cap, reused idempotency key)
  *   NEVER fall back silently to REST.
  */
@@ -51,7 +54,7 @@ export function createHybridCanvasTransport(
 ): CanvasTransport {
   const rest =
     options.restTransport ?? createRestCanvasTransport(options.workspaceId, options.documentId);
-  const timeoutMs = options.ackTimeoutMs ?? 8_000;
+  const timeoutMs = options.ackTimeoutMs ?? SYNC_LIMITS.CANVAS_OPS_ACK_TIMEOUT_MS;
 
   return {
     loadSnapshot: (sinceRevision, signal) => rest.loadSnapshot(sinceRevision, signal),
@@ -84,6 +87,15 @@ export function createHybridCanvasTransport(
         return rest.sendOps(batch);
       }
 
+      // Server explicitly rejected before processing during graceful shutdown -> NOT unknown!
+      if (ack.error === 'SERVER_DRAINING') {
+        throw new CanvasTransportError(ack.message, {
+          code: 'SERVER_DRAINING',
+          retryable: true,
+          outcomeUnknown: false,
+        });
+      }
+
       // Unknown server outcome: MUST NOT fire REST concurrently in parallel!
       if (ack.error === 'ACK_TIMEOUT') {
         throw new CanvasTransportError(ack.message, {
@@ -96,6 +108,7 @@ export function createHybridCanvasTransport(
       throw new CanvasTransportError(ack.message, {
         code: ack.error,
         retryable: ack.retryable,
+        outcomeUnknown: false,
       });
     },
   };

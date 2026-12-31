@@ -1,10 +1,19 @@
 import crypto from 'node:crypto';
 import request from 'supertest';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { disconnectDatabase, getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
+import {
+  acceptInvitationByToken,
+  createWorkspaceInvitation,
+} from '../services/invitation.service.js';
 import { ACCESS_COOKIE_NAME } from '../utils/cookies.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
 const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
 const describeDb = hasLiveDb ? describe : describe.skip;
@@ -20,19 +29,26 @@ describeDb('Phase 5 Workspaces, Invitations, Templates & Explore (real PostgreSQ
   const app = createApp();
   const createdEmails: string[] = [];
   const createdWorkspaceIds: string[] = [];
+  let guardPassed = false;
 
   async function createUser(label: string) {
-    const email = `p5-${label}-${crypto.randomUUID()}@synclayer-test.local`;
+    const email = createSyntheticTestEmail(`p5-${label}`);
     createdEmails.push(email);
     const res = await request(app)
       .post('/api/auth/register')
-      .send({ name: `P5 ${label}`, email, password: 'TestPassword123' });
+      .send({ name: `P5 ${label}`, email, password: getSyntheticTestPassword('primary') });
     expect(res.status).toBe(201);
     const access = cookieVal(res.headers['set-cookie'] as unknown as string[], ACCESS_COOKIE_NAME)!;
     return { id: res.body.data.user.id as string, email, access };
   }
 
+  beforeAll(() => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
+  });
+
   afterAll(async () => {
+    if (!guardPassed) return;
     const db = getPrismaClient();
     if (createdWorkspaceIds.length > 0) {
       await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });
@@ -536,6 +552,217 @@ describeDb('Phase 5 Workspaces, Invitations, Templates & Explore (real PostgreSQ
             .set('Cookie', `${ACCESS_COOKIE_NAME}=${userA.access}`)
         ).status,
       ).toBe(200);
+    },
+    150_000,
+  );
+
+  it(
+    'Phase 7D.2: allows non-owner leave on archived workspace and handles archive/delete/transfer races cleanly without deadlocks or partial writes',
+    async () => {
+      const db = getPrismaClient();
+      const owner = await createUser('d2-owner');
+      const editor = await createUser('d2-editor');
+      const joiner = await createUser('d2-joiner');
+
+      // 1. Archived workspace: non-owner leave ALLOWED (200), owner leave BLOCKED (403),
+      //    and role/remove/invite/accept remain rejected (409/410).
+      const archWsRes = await request(app)
+        .post('/api/workspaces')
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .send({ name: 'D2 Archive Policy', visibility: 'PRIVATE' });
+      expect(archWsRes.status).toBe(201);
+      const archWsId = archWsRes.body.data.workspace.id as string;
+      createdWorkspaceIds.push(archWsId);
+
+      // Setup invitations via service helpers so the single-IP inviteRateLimiter (20/15m)
+      // retains headroom for the actual HTTP race calls below without weakening rate limits.
+      const edInv = await createWorkspaceInvitation(archWsId, 'D2 Archive Policy', owner.id, false, {
+        inviteeEmail: editor.email,
+        role: 'EDITOR',
+        expiresInHours: 24,
+      });
+      await acceptInvitationByToken(edInv.rawToken, {
+        id: editor.id,
+        email: editor.email,
+        name: 'P5 d2-editor',
+      });
+
+      const pendingInv = await createWorkspaceInvitation(
+        archWsId,
+        'D2 Archive Policy',
+        owner.id,
+        false,
+        { role: 'VIEWER', maxUses: 2, expiresInHours: 24 },
+      );
+      const pendingToken = pendingInv.rawToken;
+
+      expect(
+        (
+          await request(app)
+            .patch(`/api/workspaces/${archWsId}`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+            .send({ isArchived: true })
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await request(app)
+            .patch(`/api/workspaces/${archWsId}/members/${editor.id}`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+            .send({ role: 'VIEWER' })
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await request(app)
+            .delete(`/api/workspaces/${archWsId}/members/${editor.id}`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        ).status,
+      ).toBe(409);
+      expect(
+        (
+          await request(app)
+            .post('/api/invitations/accept')
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${joiner.access}`)
+            .send({ token: pendingToken })
+        ).status,
+      ).toBe(410);
+      expect(
+        (
+          await request(app)
+            .post(`/api/workspaces/${archWsId}/leave`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await request(app)
+            .post(`/api/workspaces/${archWsId}/leave`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${editor.access}`)
+        ).status,
+      ).toBe(200);
+      expect(
+        await db.workspaceMember.findUnique({
+          where: { workspaceId_userId: { workspaceId: archWsId, userId: editor.id } },
+        }),
+      ).toBeNull();
+
+      // 2. Concurrent archive vs createInvitation & updateMemberRole (no 40P01 deadlock, no partial writes).
+      const raceWsRes = await request(app)
+        .post('/api/workspaces')
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .send({ name: 'D2 Archive Race', visibility: 'PRIVATE' });
+      expect(raceWsRes.status, JSON.stringify(raceWsRes.body)).toBe(201);
+      const raceWsId = raceWsRes.body.data.workspace.id as string;
+      createdWorkspaceIds.push(raceWsId);
+      const edInv2 = await createWorkspaceInvitation(raceWsId, 'D2 Archive Race', owner.id, false, {
+        inviteeEmail: editor.email,
+        role: 'EDITOR',
+        expiresInHours: 24,
+      });
+      await acceptInvitationByToken(edInv2.rawToken, {
+        id: editor.id,
+        email: editor.email,
+        name: 'P5 d2-editor',
+      });
+
+      const invCountBefore = await db.invitation.count({ where: { workspaceId: raceWsId } });
+      const [archRace, invRace, roleRace] = await Promise.all([
+        request(app)
+          .patch(`/api/workspaces/${raceWsId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ isArchived: true }),
+        request(app)
+          .post(`/api/workspaces/${raceWsId}/invitations`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ role: 'VIEWER', maxUses: 2 }),
+        request(app)
+          .patch(`/api/workspaces/${raceWsId}/members/${editor.id}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ role: 'VIEWER' }),
+      ]);
+      expect(archRace.status).toBe(200);
+      expect([201, 409]).toContain(invRace.status);
+      expect([200, 409]).toContain(roleRace.status);
+      if (invRace.status === 409) {
+        expect(invRace.body.error.code).toBe('WORKSPACE_ARCHIVED');
+        expect(await db.invitation.count({ where: { workspaceId: raceWsId } })).toBe(invCountBefore);
+      }
+      if (roleRace.status === 409) {
+        expect(roleRace.body.error.code).toBe('WORKSPACE_ARCHIVED');
+        const memRow = await db.workspaceMember.findUniqueOrThrow({
+          where: { workspaceId_userId: { workspaceId: raceWsId, userId: editor.id } },
+        });
+        expect(memRow.role).toBe('EDITOR');
+      }
+
+      // 3. Concurrent deleteWorkspace vs acceptInvitationByToken (no 40P01, clean 404/410 if delete wins).
+      const delWsRes = await request(app)
+        .post('/api/workspaces')
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .send({ name: 'D2 Delete Race', visibility: 'PRIVATE' });
+      expect(delWsRes.status, JSON.stringify(delWsRes.body)).toBe(201);
+      const delWsId = delWsRes.body.data.workspace.id as string;
+      createdWorkspaceIds.push(delWsId);
+      const delInv = await createWorkspaceInvitation(delWsId, 'D2 Delete Race', owner.id, false, {
+        role: 'VIEWER',
+        maxUses: 2,
+        expiresInHours: 24,
+      });
+      const delToken = delInv.rawToken;
+
+      const [delRes, accRes] = await Promise.all([
+        request(app)
+          .delete(`/api/workspaces/${delWsId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`),
+        request(app)
+          .post('/api/invitations/accept')
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${joiner.access}`)
+          .send({ token: delToken }),
+      ]);
+      expect(delRes.status).toBe(200);
+      expect([200, 404]).toContain(accRes.status);
+      expect(await db.workspace.findUnique({ where: { id: delWsId } })).toBeNull();
+      expect(await db.workspaceMember.count({ where: { workspaceId: delWsId } })).toBe(0);
+      expect(await db.invitation.count({ where: { workspaceId: delWsId } })).toBe(0);
+
+      // 4. Concurrent transferOwnership vs updateMemberRole (no 40P01, single OWNER invariant preserved).
+      const xfWsRes = await request(app)
+        .post('/api/workspaces')
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .send({ name: 'D2 Transfer Race', visibility: 'PRIVATE' });
+      const xfWsId = xfWsRes.body.data.workspace.id as string;
+      createdWorkspaceIds.push(xfWsId);
+      const edInv3 = await createWorkspaceInvitation(xfWsId, 'D2 Transfer Race', owner.id, false, {
+        inviteeEmail: editor.email,
+        role: 'EDITOR',
+        expiresInHours: 24,
+      });
+      await acceptInvitationByToken(edInv3.rawToken, {
+        id: editor.id,
+        email: editor.email,
+        name: 'P5 d2-editor',
+      });
+
+      const [xfRes, mrRes] = await Promise.all([
+        request(app)
+          .post(`/api/workspaces/${xfWsId}/transfer-ownership`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ newOwnerUserId: editor.id }),
+        request(app)
+          .patch(`/api/workspaces/${xfWsId}/members/${editor.id}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ role: 'VIEWER' }),
+      ]);
+      expect(xfRes.status).toBe(200);
+      expect([200, 403]).toContain(mrRes.status);
+      const owners = await db.workspaceMember.findMany({
+        where: { workspaceId: xfWsId, role: 'OWNER' },
+      });
+      const wsRow = await db.workspace.findUniqueOrThrow({ where: { id: xfWsId } });
+      expect(owners).toHaveLength(1);
+      expect(owners[0]!.userId).toBe(wsRow.ownerId);
     },
     150_000,
   );

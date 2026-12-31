@@ -179,6 +179,7 @@ describe('Phase 7C.3 HybridCanvasTransport, AutosaveQueue, SyncReconciler & Snap
       transport: hybrid,
       getBaseRevision: () => 0,
       getServerKnownIds: () => new Set(),
+      jitterRng: () => 0.5, // Deterministic midpoint (multiplier = 1.0)
       onBatchAck: vi.fn(),
     });
 
@@ -502,7 +503,8 @@ describe('Phase 7C.3 HybridCanvasTransport, AutosaveQueue, SyncReconciler & Snap
     expect(localTitle).toBe('Renamed Board');
     expect(reconciler.getLastSyncedRevision()).toBe(12);
 
-    // 4. Error backoff [1s, 2s, 4s...] with zero 0ms spin + manual bypass once!
+    // 4. Error backoff [1s, 2s, 4s...] with bounded jitter & zero 0ms spin + manual bypass once!
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // Deterministic midpoint -> exact 1,000ms
     loadSnapshot.mockClear();
     loadSnapshot.mockRejectedValue(new Error('502 Bad Gateway'));
     reconciler.requestSync('GAP');

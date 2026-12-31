@@ -10,6 +10,11 @@ import { env } from '../config/env.js';
 import { createSocketServer, type TypedSocketIOServer } from '../socket/index.js';
 import { ACCESS_COOKIE_NAME } from '../utils/cookies.js';
 import { signAccessToken } from '../utils/tokens.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
 const runLive = env.isDatabaseConfigured && env.isAuthConfigured;
 const ALLOWED_ORIGIN = env.allowedOrigins[0] ?? 'http://localhost:5173';
@@ -97,6 +102,7 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
   const createdUserIds: string[] = [];
   const createdWorkspaceIds: string[] = [];
   const openSockets: ClientSocket[] = [];
+  let guardPassed = false;
 
   let httpServer: http.Server;
   let io: TypedSocketIOServer;
@@ -130,6 +136,8 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
   }
 
   beforeAll(async () => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
     httpServer = http.createServer();
     io = createSocketServer(httpServer, { sessionRecheckIntervalMs: 60_000 });
     const app = createApp(() => io.engine.clientsCount);
@@ -147,11 +155,11 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       agent: ReturnType<typeof request.agent>,
       label: string,
     ): Promise<{ id: string; cookie: string }> => {
-      const email = `p7a-${label}-${suffix}@synclayer-test.local`;
+      const email = createSyntheticTestEmail(`p7a-${label}`);
       const res = await agent.post('/api/auth/register').send({
         name: `P7A ${label}`,
         email,
-        password: 'StrongPassword123!',
+        password: getSyntheticTestPassword('primary'),
       });
       expect(res.status).toBe(201);
       const id = res.body.data.user.id as string;
@@ -208,6 +216,7 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
     if (httpServer?.listening) {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
+    if (!guardPassed) return;
     const db = getPrismaClient();
     if (createdWorkspaceIds.length > 0) {
       await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });

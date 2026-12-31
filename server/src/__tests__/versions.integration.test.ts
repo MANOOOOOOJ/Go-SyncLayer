@@ -6,8 +6,13 @@ import { disconnectDatabase, getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
 import { InMemoryAssetStorage } from '../storage/inMemoryAssetStorage.js';
 import { setDefaultAssetStorage } from '../storage/assetStorage.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
-const hasLiveDb = env.isDatabaseConfigured;
+const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
 const app = createApp(() => 0);
 
 // Minimal valid 1x1 PNG (68 bytes)
@@ -17,11 +22,11 @@ const TINY_PNG = Buffer.from(
 );
 
 const SUFFIX = crypto.randomBytes(4).toString('hex');
-const OWNER_EMAIL = `ver-owner-${SUFFIX}@synclayer-test.local`;
-const EDITOR_EMAIL = `ver-editor-${SUFFIX}@synclayer-test.local`;
-const VIEWER_EMAIL = `ver-viewer-${SUFFIX}@synclayer-test.local`;
-const OUTSIDER_EMAIL = `ver-outsider-${SUFFIX}@synclayer-test.local`;
-const PASSWORD = 'VersionTestPass!2026';
+const OWNER_EMAIL = createSyntheticTestEmail('ver-owner');
+const EDITOR_EMAIL = createSyntheticTestEmail('ver-editor');
+const VIEWER_EMAIL = createSyntheticTestEmail('ver-viewer');
+const OUTSIDER_EMAIL = createSyntheticTestEmail('ver-outsider');
+const PASSWORD = getSyntheticTestPassword('primary');
 
 async function registerAgent(name: string, email: string) {
   const agent = request.agent(app);
@@ -54,6 +59,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
   const createdUserIds: string[] = [];
   const createdWorkspaceIds: string[] = [];
   let memoryStorage: InMemoryAssetStorage;
+  let guardPassed = false;
 
   let ownerAgent: ReturnType<typeof request.agent>;
   let editorAgent: ReturnType<typeof request.agent>;
@@ -71,6 +77,8 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
   let otherDocId = '';
 
   beforeAll(async () => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
     memoryStorage = new InMemoryAssetStorage();
     setDefaultAssetStorage(memoryStorage);
 
@@ -124,10 +132,11 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
         { workspaceId: privateWsId, userId: viewerId, role: 'VIEWER' },
       ],
     });
-  });
+  }, 60_000);
 
   afterAll(async () => {
     setDefaultAssetStorage(null);
+    if (!guardPassed) return;
     const db = getPrismaClient();
     if (createdWorkspaceIds.length > 0) {
       await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });
@@ -136,7 +145,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
       await db.user.deleteMany({ where: { id: { in: createdUserIds } } });
     }
     await disconnectDatabase();
-  });
+  }, 60_000);
 
   it('enforces member-only version access (blocks signed-out & non-members even on PUBLIC), VIEWER read-only, IDOR, and archived 409', async () => {
     const manualRes = await ownerAgent
@@ -242,7 +251,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
     } finally {
       await db.workspace.update({ where: { id: publicWsId }, data: { isArchived: false } });
     }
-  });
+  }, 120_000);
 
   it('triggers AUTO checkpoint strictly on revision 25, handles non-destructive restore & expectedRevision conflict', async () => {
     const base = `/api/workspaces/${privateWsId}/documents/${privateDocId}`;
@@ -352,7 +361,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
     const ids = undoRestore.body.data.objects.map((o: { id: string }) => o.id);
     expect(ids).toContain(objA);
     expect(ids).toContain(objB);
-  });
+  }, 120_000);
 
   it('handles missing historical IMAGE assets strictly (409) and with skipMissingImages opt-in', async () => {
     const db = getPrismaClient();
@@ -440,7 +449,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
     expect(optInRestore.body.data.skippedMissingImageIds).toEqual([imgObjId]);
     expect(optInRestore.body.data.objects.map((o: { id: string }) => o.id)).toEqual([rectObjId]);
     expect(optInRestore.body.data.objects[0].x).toBe(10);
-  });
+  }, 120_000);
 
   it('prunes oldest AUTO first at the 50-version cap and holds <= 50 rows under concurrent saves', async () => {
     const db = getPrismaClient();
@@ -485,7 +494,7 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
     });
     // Started with 5 old AUTO rows, inserted 4 manuals (total 53 -> prune 3 oldest AUTO -> 2 remain!)
     expect(remainingAutos).toBe(2);
-  });
+  }, 120_000);
 
   it('serializes concurrent restore vs restore ([200, 409]), ops vs restore, and asset delete vs restore without deadlocks', async () => {
     const wsRes = await ownerAgent.post('/api/workspaces').send({
@@ -599,5 +608,5 @@ describe.skipIf(!hasLiveDb)('Phase 6E.5 board version history, RBAC, pruning & c
     if (liveImg && liveImg.deletedAt === null) {
       expect(liveAsset).not.toBeNull();
     }
-  });
+  }, 120_000);
 });

@@ -6,6 +6,15 @@ import { createSocketServer } from './socket/index.js';
 import { setDefaultAssetStorage } from './storage/assetStorage.js';
 import { R2AssetStorage } from './storage/r2AssetStorage.js';
 import { logger } from './utils/logger.js';
+import {
+  DEFAULT_DRAIN_TIMEOUT_MS,
+  DEFAULT_FORCED_EXIT_MS,
+  classifyUnhandledRejection,
+  closeHttpServerGracefully,
+  closeSocketIoGracefully,
+  createDrainTracker,
+  createGracefulShutdownController,
+} from './utils/shutdown.js';
 
 if (env.isR2Configured) {
   setDefaultAssetStorage(
@@ -20,11 +29,25 @@ if (env.isR2Configured) {
   setDefaultAssetStorage(null);
 }
 
+const httpDrain = createDrainTracker();
+const socketOpsDrain = createDrainTracker();
 const httpServer = http.createServer();
-const io = createSocketServer(httpServer);
-const app = createApp(() => io.engine.clientsCount);
+const io = createSocketServer(httpServer, { drain: socketOpsDrain });
+const app = createApp(() => io.engine.clientsCount, httpDrain);
 
 httpServer.on('request', app);
+
+const shutdownController = createGracefulShutdownController({
+  httpDrain,
+  socketOpsDrain,
+  closeSocketServer: () => closeSocketIoGracefully(io),
+  closeHttpServer: () => closeHttpServerGracefully(httpServer),
+  disconnectDatabase,
+  drainTimeoutMs: DEFAULT_DRAIN_TIMEOUT_MS,
+  forcedExitMs: DEFAULT_FORCED_EXIT_MS,
+  logger,
+  exit: (code) => process.exit(code),
+});
 
 httpServer.listen(env.PORT, () => {
   logger.info(`Go-SyncLayer server listening on http://localhost:${env.PORT}`, {
@@ -32,22 +55,33 @@ httpServer.listen(env.PORT, () => {
     allowedOrigins: env.allowedOrigins,
     databaseConfigured: env.isDatabaseConfigured,
     r2Configured: env.isR2Configured,
+    drainTimeoutMs: DEFAULT_DRAIN_TIMEOUT_MS,
+    forcedExitMs: DEFAULT_FORCED_EXIT_MS,
   });
 });
 
-async function shutdown(signal: string): Promise<void> {
-  logger.info(`Received ${signal}, shutting down gracefully...`);
-  io.close();
-  httpServer.close(async () => {
-    await disconnectDatabase();
-    logger.info('Shutdown complete.');
-    process.exit(0);
-  });
-  setTimeout(() => {
-    logger.warn('Forced shutdown timeout reached.');
-    process.exit(1);
-  }, 5000).unref();
-}
+process.on('SIGINT', () => void shutdownController.shutdown('SIGINT', { exitCode: 0 }));
+process.on('SIGTERM', () => void shutdownController.shutdown('SIGTERM', { exitCode: 0 }));
 
-process.on('SIGINT', () => void shutdown('SIGINT'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('uncaughtException', (err) => {
+  logger.error('Uncaught exception — initiating bounded shutdown', {
+    name: err.name,
+    message: err.message,
+  });
+  void shutdownController.shutdown('uncaughtException', { exitCode: 1 });
+});
+
+process.on('unhandledRejection', (reason) => {
+  const classification = classifyUnhandledRejection(reason);
+  const rawCode =
+    reason instanceof Error ? (reason as { code?: unknown }).code : undefined;
+  logger.error('Unhandled promise rejection', {
+    classification,
+    name: reason instanceof Error ? reason.name : typeof reason,
+    code: typeof rawCode === 'string' ? rawCode : undefined,
+    message: reason instanceof Error ? reason.message : 'Non-Error rejection',
+  });
+  if (classification === 'fatal') {
+    void shutdownController.shutdown('unhandledRejection:fatal', { exitCode: 1 });
+  }
+});

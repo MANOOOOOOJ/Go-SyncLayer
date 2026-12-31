@@ -310,6 +310,9 @@ describe('Phase 6E.3 asset validation, storage, concurrency & mocked-DB service 
       $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
         const q = strings.join('?');
         sqlCalls.push(q);
+        if (q.includes('FROM "public"."workspaces"') && q.includes('FOR SHARE')) {
+          return [{ is_archived: false }];
+        }
         if (q.includes('FOR UPDATE')) return [{ id: assetId, storage_key: storageKey }];
         // Simulate referenced tombstone or active canvas_objects row
         return [{ found: 1 }];
@@ -326,7 +329,55 @@ describe('Phase 6E.3 asset validation, storage, concurrency & mocked-DB service 
     });
     expect(mockTxDelete.workspaceAsset.delete).not.toHaveBeenCalled();
     expect(await mem.exists(storageKey)).toBe(true);
-    expect(sqlCalls.some((q) => q.includes('FOR UPDATE'))).toBe(true);
+    expect(sqlCalls[0]).toContain('FROM "public"."workspaces"');
+    expect(sqlCalls[0]).toContain('FOR SHARE');
+    expect(sqlCalls[1]).toContain('workspace_assets');
+    expect(sqlCalls[1]).toContain('FOR UPDATE');
+
+    // In-tx archive or deleted workspace rejects BEFORE locking workspace_assets or deleting storage.
+    const archSql: string[] = [];
+    const mockTxArch = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        const q = strings.join('?');
+        archSql.push(q);
+        return [{ is_archived: true }];
+      }),
+      workspaceAsset: { delete: vi.fn() },
+    };
+    vi.spyOn(dbModule, 'getPrismaClient').mockReturnValue({
+      $transaction: async (fn: (tx: typeof mockTxArch) => Promise<unknown>) => fn(mockTxArch),
+    } as never);
+    await expect(deleteWorkspaceAsset(wsId, assetId, false)).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'WORKSPACE_ARCHIVED',
+    });
+    expect(archSql).toHaveLength(1);
+    expect(archSql[0]).toContain('FOR SHARE');
+    expect(mockTxArch.workspaceAsset.delete).not.toHaveBeenCalled();
+    expect(await mem.exists(storageKey)).toBe(true);
+
+    const missingSql: string[] = [];
+    const mockTxMissing = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        missingSql.push(strings.join('?'));
+        return [];
+      }),
+      workspaceAsset: { delete: vi.fn() },
+    };
+    vi.spyOn(dbModule, 'getPrismaClient').mockReturnValue({
+      $transaction: async (fn: (tx: typeof mockTxMissing) => Promise<unknown>) => fn(mockTxMissing),
+    } as never);
+    await expect(deleteWorkspaceAsset(wsId, assetId, false)).rejects.toMatchObject({
+      statusCode: 404,
+      code: 'WORKSPACE_NOT_FOUND',
+    });
+    expect(missingSql).toHaveLength(1);
+    expect(missingSql[0]).toContain('FOR SHARE');
+    expect(mockTxMissing.workspaceAsset.delete).not.toHaveBeenCalled();
+
+    vi.spyOn(dbModule, 'getPrismaClient').mockReturnValue({
+      $transaction: async (fn: (tx: typeof mockTxDelete) => Promise<unknown>) => fn(mockTxDelete),
+    } as never);
 
     // Mocked applyCanvasOpsBatch: CREATE, UPDATE, and RESTORE must lock `FOR SHARE` and reject foreign/missing assetId
     const imgObjId = crypto.randomUUID();

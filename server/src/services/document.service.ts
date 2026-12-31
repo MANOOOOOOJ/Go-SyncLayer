@@ -39,7 +39,12 @@ import {
   toCanvasObjectDTO,
   type BatchMutationCounts,
 } from '../utils/canvasOps.js';
-import { logger } from '../utils/logger.js';
+import {
+  classifyCanvasOpsErrorCode,
+  emitBroadcastFailed,
+  emitCanvasOpsCompleted,
+  emitReceiptCleanup,
+} from '../utils/syncTelemetry.js';
 import { createAutoCheckpointInTx } from './version.service.js';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 } as const;
@@ -383,19 +388,35 @@ async function hydrateCompactReceipt(
  * Never locks `workspaces`, `canvas_documents`, or `workspace_assets`.
  */
 export async function runBoundedExpiredReceiptCleanup(): Promise<number> {
-  const db = getPrismaClient();
-  const deleted = await db.$executeRaw`
-    DELETE FROM "public"."canvas_op_batches"
-    WHERE ("document_id", "actor_id", "client_batch_id") IN (
-      SELECT "document_id", "actor_id", "client_batch_id"
-      FROM "public"."canvas_op_batches"
-      WHERE "expires_at" <= (NOW() AT TIME ZONE 'UTC')
-      ORDER BY "expires_at" ASC
-      LIMIT 50
-      FOR UPDATE SKIP LOCKED
-    )
-  `;
-  return Number(deleted);
+  const startedAt = Date.now();
+  try {
+    const db = getPrismaClient();
+    const deleted = await db.$executeRaw`
+      DELETE FROM "public"."canvas_op_batches"
+      WHERE ("document_id", "actor_id", "client_batch_id") IN (
+        SELECT "document_id", "actor_id", "client_batch_id"
+        FROM "public"."canvas_op_batches"
+        WHERE "expires_at" <= (NOW() AT TIME ZONE 'UTC')
+        ORDER BY "expires_at" ASC
+        LIMIT 50
+        FOR UPDATE SKIP LOCKED
+      )
+    `;
+    const deletedCount = Number(deleted);
+    emitReceiptCleanup({
+      deletedCount,
+      durationMs: Date.now() - startedAt,
+      outcome: 'ok',
+    });
+    return deletedCount;
+  } catch (err) {
+    emitReceiptCleanup({
+      deletedCount: 0,
+      durationMs: Date.now() - startedAt,
+      outcome: 'error',
+    });
+    throw err;
+  }
 }
 
 function scheduleReceiptCleanupIfDue(): void {
@@ -406,10 +427,8 @@ function scheduleReceiptCleanupIfDue(): void {
   lastReceiptCleanupAt = now;
   receiptCleanupInFlight = true;
   void runBoundedExpiredReceiptCleanup()
-    .catch((err) => {
-      logger.error('Expired canvas_op_batches cleanup failed', {
-        message: err instanceof Error ? err.message : 'Unknown error',
-      });
+    .catch(() => {
+      // Failure is already reported via aggregate `sync.receipt.cleanup` telemetry.
     })
     .finally(() => {
       receiptCleanupInFlight = false;
@@ -429,6 +448,7 @@ function emitPostCommitBroadcast(
   committedObjects: CanvasObjectDTO[],
   options?: ApplyCanvasOpsOptions,
 ): void {
+  let currentEvent: 'ops_applied' | 'sync_required' = 'ops_applied';
   try {
     const payload: CanvasOpsAppliedPayload = {
       documentId: docId,
@@ -442,20 +462,17 @@ function emitPostCommitBroadcast(
     if (byteLength <= SYNC_LIMITS.MAX_OPS_PAYLOAD_BYTES) {
       broadcastCanvasOpsApplied(payload, options?.excludeSocketId);
     } else {
+      emitBroadcastFailed({ event: 'ops_applied', reason: 'oversized' });
+      currentEvent = 'sync_required';
       broadcastCanvasSyncRequired({
         documentId: docId,
         serverRevision: revision,
         reason: 'BATCH_TOO_LARGE',
       });
     }
-  } catch (err) {
+  } catch {
     // Post-commit best-effort broadcast MUST never fail an already-committed DB ack.
-    logger.error('Failed to broadcast canvas:ops_applied after commit', {
-      documentId: docId,
-      revision,
-      clientBatchId,
-      message: err instanceof Error ? err.message : 'Unknown error',
-    });
+    emitBroadcastFailed({ event: currentEvent, reason: 'emit_error' });
   }
 }
 
@@ -477,12 +494,24 @@ export async function applyCanvasOpsBatch(
   batch: ApplyCanvasOpsRequestDTO,
   options?: ApplyCanvasOpsOptions,
 ): Promise<ApplyCanvasOpsResponseDTO> {
-  assertWorkspaceNotArchived({ isArchived });
+  const startedAt = Date.now();
+  const transport = options?.source ?? 'rest';
+  const opCount = batch.ops.length;
 
-  const requestHash = sha256CanonicalBatchOps(batch.ops);
-  const db = getPrismaClient();
+  let txResult: {
+    response: ApplyCanvasOpsResponseDTO;
+    committedObjects: CanvasObjectDTO[];
+    acceptedCount: number;
+    replayed: boolean;
+    isCompact: boolean;
+  };
+  try {
+    assertWorkspaceNotArchived({ isArchived });
 
-  const txResult = await db.$transaction(async (tx) => {
+    const requestHash = sha256CanonicalBatchOps(batch.ops);
+    const db = getPrismaClient();
+
+    txResult = await db.$transaction(async (tx) => {
     // Level 1: Lock parent workspace FOR SHARE (serializes against archive FOR NO KEY UPDATE & delete FOR UPDATE).
     const lockedWs = await tx.$queryRaw<Array<{ is_archived: boolean }>>`
       SELECT "is_archived"
@@ -536,14 +565,16 @@ export async function applyCanvasOpsBatch(
             'This clientBatchId was already used with a different operation payload.',
           );
         }
-        const replayResponse: ApplyCanvasOpsResponseDTO = isCompactReceipt(receipt.response_json)
-          ? await hydrateCompactReceipt(tx, docId, receipt.response_json)
-          : { ...receipt.response_json, replayed: true };
+        const compactReceipt = isCompactReceipt(receipt.response_json);
+        const replayResponse: ApplyCanvasOpsResponseDTO = compactReceipt
+          ? await hydrateCompactReceipt(tx, docId, receipt.response_json as CompactCanvasOpReceiptDTO)
+          : { ...(receipt.response_json as ApplyCanvasOpsResponseDTO), replayed: true };
         return {
           response: replayResponse,
           committedObjects: [] as CanvasObjectDTO[],
           acceptedCount: 0,
           replayed: true,
+          isCompact: compactReceipt,
         };
       }
 
@@ -1144,7 +1175,7 @@ export async function applyCanvasOpsBatch(
     };
 
     // Enforce MAX_RECEIPT_RESPONSE_BYTES (600_000 UTF-8 bytes) and explicit UTC expires_at.
-    const { json: storedJson } = serializeReceiptWithBound(
+    const { json: storedJson, compact: isCompact } = serializeReceiptWithBound(
       responseBody,
       SYNC_LIMITS.MAX_RECEIPT_RESPONSE_BYTES,
     );
@@ -1161,8 +1192,49 @@ export async function applyCanvasOpsBatch(
       committedObjects,
       acceptedCount,
       replayed: false,
+      isCompact,
     };
   }, BATCH_TX_OPTIONS);
+  } catch (err) {
+    const isAppErr = err instanceof AppError;
+    const outcome = isAppErr ? (err.statusCode === 409 ? 'conflict' : 'rejected') : 'error';
+    emitCanvasOpsCompleted({
+      transport,
+      outcome,
+      durationMs: Date.now() - startedAt,
+      opCount,
+      acceptedCount: 0,
+      rejectedCount: 0,
+      isCompact: false,
+      errorCode: isAppErr ? classifyCanvasOpsErrorCode(err.code) : 'INTERNAL_ERROR',
+    });
+    throw err;
+  }
+
+  const rejectedCount = txResult.response.rejected.length;
+  const outcome = txResult.replayed
+    ? 'replayed'
+    : txResult.acceptedCount > 0
+      ? rejectedCount > 0
+        ? 'partial'
+        : 'applied'
+      : rejectedCount > 0
+        ? txResult.response.rejected.some(
+            (r) => r.reason === 'VERSION_CONFLICT' || r.reason === 'ID_CONFLICT',
+          )
+          ? 'conflict'
+          : 'rejected'
+        : 'applied';
+
+  emitCanvasOpsCompleted({
+    transport,
+    outcome,
+    durationMs: Date.now() - startedAt,
+    opCount,
+    acceptedCount: txResult.acceptedCount,
+    rejectedCount,
+    isCompact: txResult.isCompact,
+  });
 
   if (txResult.acceptedCount > 0 && !txResult.replayed) {
     emitPostCommitBroadcast(

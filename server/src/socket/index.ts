@@ -32,6 +32,8 @@ import { loadWorkspaceAccess } from '../middleware/workspaceAuth.js';
 import { applyCanvasOpsBatch } from '../services/document.service.js';
 import { AppError } from '../utils/AppError.js';
 import { logger } from '../utils/logger.js';
+import type { DrainTracker } from '../utils/shutdown.js';
+import { emitCanvasOpsCompleted, emitRateLimitRejected } from '../utils/syncTelemetry.js';
 import { PresenceManager } from './presenceManager.js';
 import {
   clearRealtimeController,
@@ -83,6 +85,8 @@ interface SocketDocEphemeralState {
 export interface CreateSocketServerOptions {
   /** Overrides periodic DB session re-check interval (used by automated expiry tests). */
   sessionRecheckIntervalMs?: number;
+  /** Optional drain tracker to reject new writes/joins and await in-flight canvas:ops during shutdown. */
+  drain?: DrainTracker;
 }
 
 /**
@@ -149,6 +153,10 @@ export function createSocketServer(
     pingInterval: 25_000,
     pingTimeout: 20_000,
     allowRequest: (req, callback) => {
+      if (options.drain?.isDraining()) {
+        callback('Server is restarting. Please retry shortly.', false);
+        return;
+      }
       const originCheck = checkSocketOrigin(req.headers);
       if (!originCheck.allowed) {
         callback(originCheck.reason ?? 'Origin not allowed.', false);
@@ -490,7 +498,6 @@ export function createSocketServer(
     socket.join(getUserRoom(socket.data.userId));
     logger.info('Socket client authenticated', {
       socketId: socket.id,
-      userId: socket.data.userId,
     });
 
     let recheckTimer: NodeJS.Timeout | null = null;
@@ -507,7 +514,7 @@ export function createSocketServer(
           } catch (error) {
             logger.error('Socket session recheck failed', {
               socketId: socket.id,
-              message: error instanceof Error ? error.message : 'Unknown error',
+              errorName: error instanceof Error ? error.name : 'UnknownError',
             });
             scheduleNextRecheck();
           }
@@ -521,6 +528,11 @@ export function createSocketServer(
       const reply = (res: JoinWorkspaceAck) => {
         if (typeof ack === 'function') ack(res);
       };
+
+      if (options.drain?.isDraining()) {
+        reply({ ok: false, error: 'SERVER_DRAINING' });
+        return;
+      }
 
       void (async () => {
         try {
@@ -645,8 +657,7 @@ export function createSocketServer(
         } catch (error) {
           logger.error('workspace:join failed', {
             socketId: socket.id,
-            userId: socket.data.userId,
-            message: error instanceof Error ? error.message : 'Unknown error',
+            errorName: error instanceof Error ? error.name : 'UnknownError',
           });
           reply({ ok: false, error: 'JOIN_FAILED' });
         }
@@ -761,6 +772,7 @@ export function createSocketServer(
         !cursorSocketLimiter.consume(socket.id) ||
         !cursorDocLimiter.consume(documentId)
       ) {
+        emitRateLimitRejected({ scope: 'cursor', transport: 'socket' });
         maybeWarnRateLimited(socket, 'cursor:move');
         return;
       }
@@ -827,6 +839,7 @@ export function createSocketServer(
       const isTerminal = data.phase === 'end' || data.phase === 'cancel';
       if (isTerminal) {
         if (!terminalPreviewLimiter.consume(socket.id)) {
+          emitRateLimitRejected({ scope: 'stroke', transport: 'socket' });
           maybeWarnRateLimited(socket, 'canvas:stroke_preview');
           return;
         }
@@ -834,6 +847,7 @@ export function createSocketServer(
         !strokeUserLimiter.consume(access.userId) ||
         !strokeDocLimiter.consume(data.documentId)
       ) {
+        emitRateLimitRejected({ scope: 'stroke', transport: 'socket' });
         maybeWarnRateLimited(socket, 'canvas:stroke_preview');
         return;
       }
@@ -846,6 +860,7 @@ export function createSocketServer(
           !entry.activeStrokes.has(data.strokeId) &&
           entry.activeStrokes.size >= MAX_TRACKED_STROKES_PER_SOCKET_DOC
         ) {
+          emitRateLimitRejected({ scope: 'stroke', transport: 'socket' });
           socket.emit('error:event', {
             code: 'RATE_LIMITED',
             message: 'Too many concurrent stroke previews.',
@@ -915,6 +930,7 @@ export function createSocketServer(
       const isTerminal = data.phase === 'end' || data.phase === 'cancel';
       if (isTerminal) {
         if (!terminalPreviewLimiter.consume(socket.id)) {
+          emitRateLimitRejected({ scope: 'transform', transport: 'socket' });
           maybeWarnRateLimited(socket, 'canvas:transform_preview');
           return;
         }
@@ -922,6 +938,7 @@ export function createSocketServer(
         !transformUserLimiter.consume(access.userId) ||
         !transformDocLimiter.consume(data.documentId)
       ) {
+        emitRateLimitRejected({ scope: 'transform', transport: 'socket' });
         maybeWarnRateLimited(socket, 'canvas:transform_preview');
         return;
       }
@@ -949,6 +966,31 @@ export function createSocketServer(
       const reply = (res: CanvasOpsAck) => {
         if (typeof ack === 'function') ack(res);
       };
+
+      const releaseOp = options.drain ? options.drain.tryEnter() : () => {};
+      if (!releaseOp) {
+        const rawOps =
+          rawPayload && typeof rawPayload === 'object' && 'ops' in rawPayload
+            ? (rawPayload as { ops?: unknown }).ops
+            : undefined;
+        emitCanvasOpsCompleted({
+          transport: 'socket',
+          outcome: 'draining',
+          durationMs: 0,
+          opCount: Array.isArray(rawOps) ? Math.min(rawOps.length, 1000) : 0,
+          acceptedCount: 0,
+          rejectedCount: 0,
+          isCompact: false,
+          errorCode: 'SERVER_DRAINING',
+        });
+        reply({
+          ok: false,
+          error: 'SERVER_DRAINING',
+          message: 'Server is restarting. Please retry shortly.',
+          retryable: true,
+        });
+        return;
+      }
 
       void (async () => {
         try {
@@ -1055,7 +1097,19 @@ export function createSocketServer(
 
           // Shared per-user limit (prevents double-dipping REST + Socket) + per-document limit.
           const userLimit = consumeSharedCanvasOpsUserLimit(socket.data.userId);
-          if (!userLimit.allowed || !canvasOpsDocLimiter.consume(data.documentId)) {
+          if (!userLimit.allowed) {
+            emitRateLimitRejected({ scope: 'user_ops', transport: 'socket' });
+            maybeWarnRateLimited(socket, 'canvas:ops');
+            reply({
+              ok: false,
+              error: 'RATE_LIMITED',
+              message: 'Too many canvas updates. Please pause briefly and try again.',
+              retryable: true,
+            });
+            return;
+          }
+          if (!canvasOpsDocLimiter.consume(data.documentId)) {
+            emitRateLimitRejected({ scope: 'doc_ops', transport: 'socket' });
             maybeWarnRateLimited(socket, 'canvas:ops');
             reply({
               ok: false,
@@ -1104,8 +1158,7 @@ export function createSocketServer(
 
           logger.error('Socket canvas:ops failed', {
             socketId: socket.id,
-            userId: socket.data.userId,
-            message: error instanceof Error ? error.message : 'Unknown error',
+            errorName: error instanceof Error ? error.name : 'UnknownError',
           });
           reply({
             ok: false,
@@ -1113,6 +1166,8 @@ export function createSocketServer(
             message: 'Unable to save canvas operations right now.',
             retryable: true,
           });
+        } finally {
+          releaseOp();
         }
       })();
     });
@@ -1139,7 +1194,6 @@ export function createSocketServer(
       socketWorkspaceSeq.delete(socket.id);
       logger.info('Socket client disconnected', {
         socketId: socket.id,
-        userId: socket.data.userId,
         reason,
       });
     });

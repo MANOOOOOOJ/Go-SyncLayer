@@ -20,6 +20,7 @@ import {
   type RegisterPayload,
   type UpdateProfilePayload,
 } from '../services/authService';
+import { postTabSyncMessage } from '../utils/tabSyncChannel';
 
 export interface AuthContextValue {
   user: UserDTO | null;
@@ -106,6 +107,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await logoutAccount();
     } finally {
+      postTabSyncMessage({ type: 'LOGOUT' });
       clearLocalUser('/login');
     }
   }, [clearLocalUser]);
@@ -114,6 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await logoutAllSessions();
     } finally {
+      postTabSyncMessage({ type: 'LOGOUT' });
       clearLocalUser('/login');
     }
   }, [clearLocalUser]);

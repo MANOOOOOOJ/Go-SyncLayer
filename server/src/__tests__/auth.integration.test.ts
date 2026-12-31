@@ -1,10 +1,15 @@
 import crypto from 'node:crypto';
 import request from 'supertest';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { disconnectDatabase, getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
 import { ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME } from '../utils/cookies.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
 const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
 const describeDb = hasLiveDb ? describe : describe.skip;
@@ -22,14 +27,21 @@ function extractCookieValue(setCookies: string[] | undefined, name: string): str
 describeDb('Auth API integration tests (real PostgreSQL)', () => {
   const app = createApp();
   const createdEmails: string[] = [];
+  let guardPassed = false;
 
   function uniqueEmail(): string {
-    const email = `phase4-test-${crypto.randomUUID()}@synclayer-test.local`;
+    const email = createSyntheticTestEmail('phase4-test');
     createdEmails.push(email);
     return email;
   }
 
+  beforeAll(() => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
+  });
+
   afterAll(async () => {
+    if (!guardPassed) return;
     if (createdEmails.length > 0) {
       const db = getPrismaClient();
       await db.user.deleteMany({
@@ -43,8 +55,9 @@ describeDb('Auth API integration tests (real PostgreSQL)', () => {
     'completes full lifecycle: register, duplicate guard, login, /me, DB revocation check, refresh reuse detection, profile update, password change revoking ALL sessions, logout, and CSRF check',
     async () => {
       const email = uniqueEmail();
-      const initialPassword = 'TestPassword123';
-      const rotatedPassword = 'NewPassword456';
+      const initialPassword = getSyntheticTestPassword('primary');
+      const rotatedPassword = getSyntheticTestPassword('rotated');
+      const wrongPassword = getSyntheticTestPassword('wrong');
 
       // 1. CORS & CSRF defense-in-depth block cross-origin state-changing requests
       const corsDenied = await request(app)
@@ -94,10 +107,10 @@ describeDb('Auth API integration tests (real PostgreSQL)', () => {
       // 4. Generic 401 on wrong password & unknown email
       const badPass = await request(app)
         .post('/api/auth/login')
-        .send({ email, password: 'WrongPassword1' });
+        .send({ email, password: wrongPassword });
       const badUser = await request(app)
         .post('/api/auth/login')
-        .send({ email: `missing-${crypto.randomUUID()}@synclayer-test.local`, password: initialPassword });
+        .send({ email: createSyntheticTestEmail('missing'), password: initialPassword });
       expect(badPass.status).toBe(401);
       expect(badUser.status).toBe(401);
       expect(badPass.body.error.code).toBe('INVALID_CREDENTIALS');
@@ -193,7 +206,7 @@ describeDb('Auth API integration tests (real PostgreSQL)', () => {
       const badPwChange = await request(app)
         .post('/api/auth/change-password')
         .set('Cookie', `${ACCESS_COOKIE_NAME}=${access3}`)
-        .send({ currentPassword: 'WrongPassword1', newPassword: rotatedPassword });
+        .send({ currentPassword: wrongPassword, newPassword: rotatedPassword });
       expect(badPwChange.status).toBe(401);
 
       const okPwChange = await request(app)

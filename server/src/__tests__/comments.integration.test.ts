@@ -1,10 +1,15 @@
 import crypto from 'node:crypto';
 import request from 'supertest';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { disconnectDatabase, getPrismaClient } from '../config/db.js';
 import { env } from '../config/env.js';
 import { ACCESS_COOKIE_NAME } from '../utils/cookies.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
 const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
 const describeDb = hasLiveDb ? describe : describe.skip;
@@ -20,13 +25,14 @@ describeDb('Phase 6E.2 Board Comments & Reactions API (real PostgreSQL)', () => 
   const app = createApp();
   const createdEmails: string[] = [];
   const createdWorkspaceIds: string[] = [];
+  let guardPassed = false;
 
   async function createUser(label: string) {
-    const email = `p6e2-${label}-${crypto.randomUUID()}@synclayer-test.local`;
+    const email = createSyntheticTestEmail(`p6e2-${label}`);
     createdEmails.push(email);
     const res = await request(app)
       .post('/api/auth/register')
-      .send({ name: `C ${label}`, email, password: 'TestPassword123' });
+      .send({ name: `C ${label}`, email, password: getSyntheticTestPassword('primary') });
     expect(res.status).toBe(201);
     const access = cookieVal(res.headers['set-cookie'] as unknown as string[], ACCESS_COOKIE_NAME)!;
     return { id: res.body.data.user.id as string, email, access };
@@ -68,7 +74,13 @@ describeDb('Phase 6E.2 Board Comments & Reactions API (real PostgreSQL)', () => 
     expect(accept.status).toBe(200);
   }
 
+  beforeAll(() => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
+  });
+
   afterAll(async () => {
+    if (!guardPassed) return;
     const db = getPrismaClient();
     if (createdWorkspaceIds.length > 0) {
       await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });

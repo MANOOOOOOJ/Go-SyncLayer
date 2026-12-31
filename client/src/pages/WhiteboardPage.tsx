@@ -1,5 +1,6 @@
 import {
   IMAGE_LIMITS,
+  SYNC_LIMITS,
   VERSION_LIMITS,
   type BoardCommentDTO,
   type BoardVersionDetailDTO,
@@ -47,6 +48,7 @@ const VersionPreviewOverlay = lazy(() =>
 );
 import {
   AutosaveQueue,
+  buildBoardRecoverySnapshot,
   type QueueSnapshot,
 } from '../components/whiteboard/engine/autosaveQueue';
 import { reconcileBatchAck } from '../components/whiteboard/engine/conflictReconcile';
@@ -142,8 +144,11 @@ const INITIAL_QUEUE_SNAPSHOT: QueueSnapshot = {
   inFlightCount: 0,
   retryAttempt: 0,
   lastError: null,
+  lastErrorCode: null,
   lastSavedAt: null,
   hasUnsaved: false,
+  outcomeUnknown: false,
+  outcomeUnknownSince: null,
 };
 
 const noop = () => {};
@@ -159,6 +164,7 @@ export function WhiteboardPage() {
     getWorkspacePresence,
     subscribeMemberChanged,
     subscribeWorkspaceUpdated,
+    subscribeWorkspaceArchived,
     emitCursorMove,
     emitStrokePreview,
     emitTransformPreview,
@@ -196,6 +202,10 @@ export function WhiteboardPage() {
   const [queueSnapshot, setQueueSnapshot] = useState<QueueSnapshot>(INITIAL_QUEUE_SNAPSHOT);
   const [conflictCount, setConflictCount] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [outcomeUnknownStale, setOutcomeUnknownStale] = useState(false);
+  const [isBrowserOffline, setIsBrowserOffline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false,
+  );
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [isSyncingDelta, setIsSyncingDelta] = useState(false);
 
@@ -491,7 +501,19 @@ export function WhiteboardPage() {
     });
     reconcilerRef.current = reconciler;
 
-    const onOnline = () => queue.handleOnline();
+    const onOffline = () => {
+      setIsBrowserOffline(true);
+      queue.handleOffline();
+      reconciler.syncEligibilityUpdated();
+      announce('You are offline. Edits are kept locally.');
+    };
+    const onOnline = () => {
+      setIsBrowserOffline(false);
+      queue.handleOnline();
+      reconciler.syncEligibilityUpdated();
+      reconciler.requestSync('RECONNECT');
+      announce('Back online — syncing changes.');
+    };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (queue.getSnapshot().hasUnsaved) {
         e.preventDefault();
@@ -510,12 +532,14 @@ export function WhiteboardPage() {
       }
     };
 
+    window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
+      window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', onPageHide);
@@ -1066,6 +1090,49 @@ export function WhiteboardPage() {
   }, [isAuthenticated, loadedWorkspaceId, connectionState, canWrite, presenting, loadedIsArchived, setPresenceStatus]);
 
   useEffect(() => {
+    if (!queueSnapshot.outcomeUnknown || queueSnapshot.outcomeUnknownSince === null) {
+      setOutcomeUnknownStale(false);
+      return;
+    }
+    const elapsed = Date.now() - queueSnapshot.outcomeUnknownSince;
+    if (elapsed >= SYNC_LIMITS.OUTCOME_UNKNOWN_WARN_MS) {
+      setOutcomeUnknownStale(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setOutcomeUnknownStale(true);
+    }, SYNC_LIMITS.OUTCOME_UNKNOWN_WARN_MS - elapsed);
+    return () => clearTimeout(timer);
+  }, [queueSnapshot.outcomeUnknown, queueSnapshot.outcomeUnknownSince]);
+
+  const handleDownloadRecoveryBackup = useCallback(() => {
+    if (!snapshot) return;
+    const recovery = queueRef.current?.getRecoveryPayload() ?? {
+      pendingOps: [],
+      inFlightBatch: null,
+    };
+    const payload = buildBoardRecoverySnapshot({
+      workspaceId: snapshot.workspace.id,
+      documentId: snapshot.document.id,
+      boardTitle: snapshot.document.title,
+      revision: docStateRef.current.revision,
+      gridEnabled: gridEnabledRef.current,
+      objects: Object.values(docStateRef.current.objectsById),
+      pendingOps: recovery.pendingOps,
+      inFlightBatch: recovery.inFlightBatch,
+    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeTitle = snapshot.document.title.replace(/[^a-z0-9-_]+/gi, '-').toLowerCase() || 'board';
+    link.href = url;
+    link.download = `${safeTitle}-recovery.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    announce('Downloaded local board recovery backup');
+  }, [snapshot, announce]);
+
+  useEffect(() => {
     if (!isAuthenticated || !loadedWorkspaceId) return;
     const unsubMember = subscribeMemberChanged((payload) => {
       if (payload.workspaceId !== loadedWorkspaceId) return;
@@ -1083,9 +1150,15 @@ export function WhiteboardPage() {
       if (payload.id !== loadedWorkspaceId) return;
       void handleSyncLatest();
     });
+    // Advisory cross-tab archival hint: always re-verify against server snapshot.
+    const unsubArchived = subscribeWorkspaceArchived((archivedWsId) => {
+      if (archivedWsId !== loadedWorkspaceId) return;
+      reconcilerRef.current?.requestSync('FULL_SNAPSHOT', { manual: true });
+    });
     return () => {
       unsubMember();
       unsubUpdated();
+      unsubArchived();
     };
   }, [
     isAuthenticated,
@@ -1093,6 +1166,7 @@ export function WhiteboardPage() {
     currentUserId,
     subscribeMemberChanged,
     subscribeWorkspaceUpdated,
+    subscribeWorkspaceArchived,
     handleSyncLatest,
     announce,
   ]);
@@ -2180,12 +2254,40 @@ export function WhiteboardPage() {
           )}
 
         {!presenting &&
-          (notice || queueSnapshot.lastError || uploadState.status !== 'idle') && (
+          (notice ||
+            queueSnapshot.lastError ||
+            uploadState.status !== 'idle' ||
+            isBrowserOffline ||
+            (isAuthenticated && connectionState === 'reconnecting')) && (
             <div
               className={`pointer-events-none fixed right-4 left-4 z-30 flex flex-col gap-2 md:right-auto md:bottom-4 md:left-4 md:max-w-sm ${
                 canWrite ? 'bottom-[144px]' : 'bottom-[76px]'
               }`}
             >
+              {(isBrowserOffline ||
+                (isAuthenticated && connectionState === 'reconnecting')) &&
+                !queueSnapshot.lastError && (
+                  <div
+                    role="status"
+                    className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-border-lavender bg-surface/95 px-3.5 py-2 text-xs font-medium text-ink-secondary shadow-soft backdrop-blur-md"
+                  >
+                    <span className="min-w-0 flex-1 break-words">
+                      {isBrowserOffline
+                        ? 'Offline — edits stay saved locally until you reconnect.'
+                        : 'Reconnecting live sync…'}
+                    </span>
+                    {queueSnapshot.hasUnsaved && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleDownloadRecoveryBackup}
+                      >
+                        Backup
+                      </Button>
+                    )}
+                  </div>
+                )}
+
               {uploadState.status !== 'idle' && (
                 <div
                   role={uploadState.status === 'error' ? 'alert' : 'status'}
@@ -2241,14 +2343,29 @@ export function WhiteboardPage() {
               {(notice || queueSnapshot.lastError) && (
                 <div
                   role="status"
-                  className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-border-lavender bg-surface/95 px-3.5 py-2.5 text-xs font-medium text-ink-primary shadow-soft backdrop-blur-md"
+                  className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl border border-border-lavender bg-surface/95 px-3.5 py-2.5 text-xs font-medium text-ink-primary shadow-soft backdrop-blur-md"
                 >
                   <span className="min-w-0 flex-1 break-words">
                     {notice ?? queueSnapshot.lastError}
                   </span>
-                  {conflictCount > 0 && (
+                  {(conflictCount > 0 ||
+                    queueSnapshot.lastErrorCode === 'IDEMPOTENCY_KEY_REUSED') && (
                     <Button variant="secondary" size="sm" onClick={() => void handleSyncLatest()}>
                       Sync
+                    </Button>
+                  )}
+                  {(queueSnapshot.status === 'auth_error' ||
+                    queueSnapshot.status === 'read_only_error' ||
+                    queueSnapshot.status === 'error' ||
+                    queueSnapshot.lastErrorCode === 'IDEMPOTENCY_KEY_REUSED' ||
+                    outcomeUnknownStale ||
+                    (queueSnapshot.status === 'offline' && queueSnapshot.hasUnsaved)) && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleDownloadRecoveryBackup}
+                    >
+                      Backup
                     </Button>
                   )}
                   <button

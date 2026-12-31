@@ -2,6 +2,7 @@ import { ipKeyGenerator, rateLimit, type RateLimitRequestHandler } from 'express
 import { SYNC_LIMITS } from '@synclayer/shared';
 import type { RequestHandler } from 'express';
 import { env } from '../config/env.js';
+import { emitRateLimitRejected } from '../utils/syncTelemetry.js';
 
 const CANVAS_OPS_PATH_RE = /^\/workspaces\/[^/]+\/documents\/[^/]+\/ops\/?$/;
 const COMMENT_PATH_RE = /^\/workspaces\/[^/]+\/documents\/[^/]+\/comments(?:\/.*)?$/;
@@ -189,6 +190,7 @@ export function createCanvasOpsRateLimiter(options?: {
     }
     const check = consumeSharedCanvasOpsUserLimit(req.auth.userId, max, windowMs);
     if (!check.allowed) {
+      emitRateLimitRejected({ scope: 'user_ops', transport: 'rest' });
       res.setHeader('Retry-After', String(Math.ceil(check.retryAfterMs / 1000)));
       res.status(429).json({
         ok: false,

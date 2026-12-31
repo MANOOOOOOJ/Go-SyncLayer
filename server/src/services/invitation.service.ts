@@ -8,6 +8,7 @@ import {
   type WorkspaceMemberDTO,
   type WorkspaceRole,
 } from '@synclayer/shared';
+import type { Prisma } from '../generated/prisma/client.js';
 import { getPrismaClient } from '../config/db.js';
 import { assertWorkspaceNotArchived } from '../middleware/workspaceAuth.js';
 import { AppError } from '../utils/AppError.js';
@@ -18,6 +19,26 @@ import {
 } from '../utils/crypto.js';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 } as const;
+
+/**
+ * Level 1 lock helper enforcing `workspaces -> child rows` DAG across member & invitation writes.
+ */
+async function lockWorkspaceForShare(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+): Promise<{ is_archived: boolean; owner_id: string }> {
+  const locked = await tx.$queryRaw<Array<{ is_archived: boolean; owner_id: string }>>`
+    SELECT "is_archived", "owner_id"
+    FROM "public"."workspaces"
+    WHERE "id" = ${workspaceId}::uuid
+    FOR SHARE
+  `;
+  const ws = locked[0];
+  if (!ws) {
+    throw new AppError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+  }
+  return ws;
+}
 
 function toInvitationDTO(row: {
   id: string;
@@ -95,6 +116,16 @@ export async function updateWorkspaceMemberRole(
 
   const db = getPrismaClient();
   const updated = await db.$transaction(async (tx) => {
+    const ws = await lockWorkspaceForShare(tx, workspaceId);
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+    if (ws.owner_id !== ownerId) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'You do not have permission to perform this action on this workspace.',
+      );
+    }
+
     const existing = await tx.workspaceMember.findUnique({
       where: { workspaceId_userId: { workspaceId, userId: targetUserId } },
       select: { id: true, role: true, user: { select: { name: true } } },
@@ -160,6 +191,16 @@ export async function removeWorkspaceMember(
 
   const db = getPrismaClient();
   await db.$transaction(async (tx) => {
+    const ws = await lockWorkspaceForShare(tx, workspaceId);
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+    if (ws.owner_id !== ownerId) {
+      throw new AppError(
+        403,
+        'FORBIDDEN',
+        'You do not have permission to perform this action on this workspace.',
+      );
+    }
+
     const existing = await tx.workspaceMember.findUnique({
       where: { workspaceId_userId: { workspaceId, userId: targetUserId } },
       select: { id: true, role: true, user: { select: { name: true } } },
@@ -202,6 +243,16 @@ export async function leaveWorkspace(
 
   const db = getPrismaClient();
   await db.$transaction(async (tx) => {
+    // Non-owner members may leave even when the workspace is archived; still lock parent first.
+    const ws = await lockWorkspaceForShare(tx, workspaceId);
+    if (ws.owner_id === userId) {
+      throw new AppError(
+        400,
+        'OWNER_MUST_TRANSFER',
+        'Owners must transfer ownership or delete the workspace before leaving.',
+      );
+    }
+
     const deleted = await tx.workspaceMember.deleteMany({
       where: { workspaceId, userId, role: { not: 'OWNER' } },
     });
@@ -270,6 +321,9 @@ export async function createWorkspaceInvitation(
     : Math.min(input.maxUses ?? INVITE_LIMITS.DEFAULT_LINK_MAX_USES, INVITE_LIMITS.MAX_USES_CAP);
 
   const row = await db.$transaction(async (tx) => {
+    const ws = await lockWorkspaceForShare(tx, workspaceId);
+    assertWorkspaceNotArchived({ isArchived: ws.is_archived });
+
     const invite = await tx.invitation.create({
       data: {
         workspaceId,
@@ -433,7 +487,10 @@ export async function acceptInvitationByToken(
     if (!invite) {
       throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found or invalid.');
     }
-    if (invite.workspace.isArchived) {
+
+    // Lock parent workspace FOR SHARE before rechecking archive state or mutating child rows.
+    const ws = await lockWorkspaceForShare(tx, invite.workspaceId);
+    if (ws.is_archived) {
       throw new AppError(410, 'WORKSPACE_ARCHIVED', 'This workspace has been archived.');
     }
     if (invite.revokedAt) {

@@ -9,6 +9,7 @@ import {
   type CanvasSyncRequiredPayload,
   type DocumentSnapshotDTO,
 } from '@synclayer/shared';
+import { computeJitteredBackoffMs } from './autosaveQueue';
 import { reconcileBatchAck, type AckReconciliationResult } from './conflictReconcile';
 
 export type SyncReason =
@@ -571,7 +572,8 @@ export class SyncReconciler {
       } catch (err) {
         if (this.disposed || controller.signal.aborted || myGen !== this.syncGeneration) return;
         const backoffTable = SYNC_LIMITS.SYNC_RETRY_BACKOFF_MS;
-        const delay = backoffTable[Math.min(this.errorAttempt, backoffTable.length - 1)]!;
+        const baseDelay = backoffTable[Math.min(this.errorAttempt, backoffTable.length - 1)]!;
+        const delay = computeJitteredBackoffMs(baseDelay, SYNC_LIMITS.SYNC_RETRY_JITTER_FACTOR);
         this.errorAttempt += 1;
         this.nextAllowedSyncAt = Date.now() + delay;
         this.cb.onSyncError?.(err);
@@ -787,13 +789,24 @@ export class SyncReconciler {
   }
 
   private scheduleRetryBackoff(): void {
-    if (this.retryBackoffTimer !== null || this.disposed || !this.cb.isForegroundEligible()) {
+    if (
+      this.retryBackoffTimer !== null ||
+      this.disposed ||
+      !this.cb.isForegroundEligible() ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    ) {
       return;
     }
     const waitMs = Math.max(100, this.nextAllowedSyncAt - Date.now());
     this.retryBackoffTimer = setTimeout(() => {
       this.retryBackoffTimer = null;
-      if (this.disposed || !this.cb.canRunSync()) return;
+      if (
+        this.disposed ||
+        !this.cb.canRunSync() ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        return;
+      }
       this.requestSync('GAP');
     }, waitMs);
   }

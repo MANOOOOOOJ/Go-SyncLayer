@@ -7,6 +7,11 @@ import { env } from '../config/env.js';
 import { setAssetStorage } from '../storage/assetStorage.js';
 import { InMemoryAssetStorage } from '../storage/inMemoryAssetStorage.js';
 import { ACCESS_COOKIE_NAME } from '../utils/cookies.js';
+import {
+  assertAllowedTestDatabase,
+  createSyntheticTestEmail,
+  getSyntheticTestPassword,
+} from './helpers/testTargetGuard.js';
 
 const hasLiveDb = env.isDatabaseConfigured && env.isAuthConfigured;
 const describeDb = hasLiveDb ? describe : describe.skip;
@@ -48,12 +53,18 @@ describeDb('Phase 6E.3 WorkspaceAsset & IMAGE Canvas Ops (real Neon + InMemoryAs
   const memStorage = new InMemoryAssetStorage();
   const createdEmails: string[] = [];
   const createdWorkspaceIds: string[] = [];
+  let guardPassed = false;
 
   beforeAll(() => {
+    assertAllowedTestDatabase();
+    guardPassed = true;
     setAssetStorage(memStorage);
   });
 
   afterAll(async () => {
+    setAssetStorage(undefined);
+    memStorage.clear();
+    if (!guardPassed) return;
     const db = getPrismaClient();
     if (createdWorkspaceIds.length > 0) {
       await db.workspace.deleteMany({ where: { id: { in: createdWorkspaceIds } } });
@@ -61,17 +72,15 @@ describeDb('Phase 6E.3 WorkspaceAsset & IMAGE Canvas Ops (real Neon + InMemoryAs
     if (createdEmails.length > 0) {
       await db.user.deleteMany({ where: { email: { in: createdEmails } } });
     }
-    setAssetStorage(undefined);
-    memStorage.clear();
     await disconnectDatabase();
   });
 
   async function createUser(label: string) {
-    const email = `p6e3-${label}-${crypto.randomUUID()}@synclayer-test.local`;
+    const email = createSyntheticTestEmail(`p6e3-${label}`);
     createdEmails.push(email);
     const res = await request(app)
       .post('/api/auth/register')
-      .send({ name: `A ${label}`, email, password: 'TestPassword123' });
+      .send({ name: `A ${label}`, email, password: getSyntheticTestPassword('primary') });
     expect(res.status).toBe(201);
     const access = cookieVal(res.headers['set-cookie'] as unknown as string[], ACCESS_COOKIE_NAME)!;
     return { id: res.body.data.user.id as string, email, access };
@@ -402,15 +411,71 @@ describeDb('Phase 6E.3 WorkspaceAsset & IMAGE Canvas Ops (real Neon + InMemoryAs
         }
       }
 
-      // 7. Workspace deletion snapshots storageKey before DB cascade and calls storage.delete()
+      // 7. Phase 7D.2: Concurrent archiveWorkspace vs deleteWorkspaceAsset (no 40P01, consistent storage/DB)
+      const archAssetUpload = await request(app)
+        .post(`/api/workspaces/${wsA.workspaceId}/assets`)
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .attach('file', png, { filename: 'arch-race.png', contentType: 'image/png' });
+      expect(archAssetUpload.status).toBe(201);
+      const archAssetId = archAssetUpload.body.data.asset.id as string;
+      const archAssetRow = await db.workspaceAsset.findUniqueOrThrow({ where: { id: archAssetId } });
+
+      const [archiveRes, delArchAssetRes] = await Promise.all([
+        request(app)
+          .patch(`/api/workspaces/${wsA.workspaceId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+          .send({ isArchived: true }),
+        request(app)
+          .delete(`/api/workspaces/${wsA.workspaceId}/assets/${archAssetId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`),
+      ]);
+      expect(archiveRes.status).toBe(200);
+      expect([200, 409]).toContain(delArchAssetRes.status);
+      if (delArchAssetRes.status === 409) {
+        expect(delArchAssetRes.body.error.code).toBe('WORKSPACE_ARCHIVED');
+        expect(await db.workspaceAsset.findUnique({ where: { id: archAssetId } })).not.toBeNull();
+        expect(await memStorage.exists(archAssetRow.storageKey)).toBe(true);
+      } else {
+        expect(await db.workspaceAsset.findUnique({ where: { id: archAssetId } })).toBeNull();
+        expect(await memStorage.exists(archAssetRow.storageKey)).toBe(false);
+      }
+
+      // Unarchive so workspace deletion test below remains unaffected
+      expect(
+        (
+          await request(app)
+            .patch(`/api/workspaces/${wsA.workspaceId}`)
+            .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+            .send({ isArchived: false })
+        ).status,
+      ).toBe(200);
+
+      // 8. Phase 7D.2: Concurrent deleteWorkspace vs deleteWorkspaceAsset (no 40P01, clean 200/404, zero orphans)
       const assetARow = await db.workspaceAsset.findUniqueOrThrow({ where: { id: assetAId } });
       expect(await memStorage.exists(assetARow.storageKey)).toBe(true);
-      const delWs = await request(app)
-        .delete(`/api/workspaces/${wsA.workspaceId}`)
-        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`);
+      const delRaceUpload = await request(app)
+        .post(`/api/workspaces/${wsA.workspaceId}/assets`)
+        .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`)
+        .attach('file', png, { filename: 'del-race.png', contentType: 'image/png' });
+      expect(delRaceUpload.status).toBe(201);
+      const delRaceAssetId = delRaceUpload.body.data.asset.id as string;
+      const delRaceAssetRow = await db.workspaceAsset.findUniqueOrThrow({ where: { id: delRaceAssetId } });
+
+      const [delWs, delAssetRace] = await Promise.all([
+        request(app)
+          .delete(`/api/workspaces/${wsA.workspaceId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`),
+        request(app)
+          .delete(`/api/workspaces/${wsA.workspaceId}/assets/${delRaceAssetId}`)
+          .set('Cookie', `${ACCESS_COOKIE_NAME}=${owner.access}`),
+      ]);
       expect(delWs.status).toBe(200);
+      expect([200, 404]).toContain(delAssetRace.status);
       expect(await db.workspaceAsset.count({ where: { workspaceId: wsA.workspaceId } })).toBe(0);
       expect(await memStorage.exists(assetARow.storageKey)).toBe(false);
+      if (delAssetRace.status === 200) {
+        expect(await memStorage.exists(delRaceAssetRow.storageKey)).toBe(false);
+      }
     },
     180_000,
   );

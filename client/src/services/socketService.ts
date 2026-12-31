@@ -11,6 +11,12 @@ import type {
 import type { Socket } from 'socket.io-client';
 import { runSingleFlightRefresh } from './api';
 
+// Kept local (type-only import from @synclayer/shared) so eager RealtimeContext does not pull
+// Zod validation schemas (~101 kB) into the initial entry bundle. Parity is asserted in SocketResilience.test.tsx.
+const DEFAULT_CANVAS_OPS_ACK_TIMEOUT_MS = 35_000;
+const DEFAULT_OFFLINE_REFRESH_THRESHOLD_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
+
 export type RealtimeConnectionState =
   | 'disconnected'
   | 'connecting'
@@ -36,14 +42,18 @@ export interface SocketConnectErrorLike extends Error {
   data?: { code?: string; message?: string };
 }
 
-class SocketService {
+export class SocketService {
   private socket: TypedClientSocket | null = null;
   private initPromise: Promise<TypedClientSocket | null> | null = null;
   private connectAttemptId = 0;
   private state: RealtimeConnectionState = 'disconnected';
   private lastError: string | null = null;
+  private lastDisconnectedAt: number | null = null;
+  private reconnectExhausted = false;
+  private refreshInFlight = false;
   private hasAttemptedRefresh = false;
   private intentionalDisconnect = false;
+  private readonly pendingOpsSettlers = new Set<() => void>();
   private readonly stateListeners = new Set<
     (state: RealtimeConnectionState, lastError: string | null) => void
   >();
@@ -52,6 +62,12 @@ class SocketService {
     Set<(...args: unknown[]) => void>
   >();
   private onAuthInvalidated: ((code: string) => void) | null = null;
+
+  private settlePendingOpsAsUnknown(): void {
+    for (const settle of Array.from(this.pendingOpsSettlers)) {
+      settle();
+    }
+  }
 
   private setState(next: RealtimeConnectionState, error: string | null = null): void {
     this.state = next;
@@ -80,25 +96,37 @@ class SocketService {
           withCredentials: true,
           transports: ['websocket', 'polling'],
           reconnection: true,
-          reconnectionAttempts: 8,
+          reconnectionAttempts: DEFAULT_MAX_RECONNECT_ATTEMPTS,
           reconnectionDelay: 1000,
           reconnectionDelayMax: 15_000,
+          randomizationFactor: 0.5,
         });
 
         socket.on('connect', () => {
           this.hasAttemptedRefresh = false;
+          this.reconnectExhausted = false;
+          this.lastDisconnectedAt = null;
           this.setState('connected', null);
         });
 
         socket.on('disconnect', (reason) => {
+          // Settle any in-flight canvas:ops ack immediately as ACK_TIMEOUT (outcomeUnknown: true)
+          // so the user does not stall waiting 35s after a drop; AutosaveQueue retries with same batch ID.
+          this.settlePendingOpsAsUnknown();
+
           if (this.intentionalDisconnect || this.state === 'auth_error') {
             if (this.state !== 'auth_error') {
               this.setState('disconnected', null);
             }
             return;
           }
+          if (this.lastDisconnectedAt === null) {
+            this.lastDisconnectedAt = Date.now();
+          }
           if (reason === 'io server disconnect') {
-            this.setState('disconnected', 'Disconnected by server');
+            // Rolling restart / server-initiated close: remain resumable on online/visibility or retry.
+            this.reconnectExhausted = true;
+            this.setState('reconnecting', 'Server closed connection — waiting to reconnect.');
             return;
           }
           this.setState('reconnecting', null);
@@ -112,6 +140,7 @@ class SocketService {
 
         socket.io.on('reconnect_failed', () => {
           if (!this.intentionalDisconnect && this.state !== 'auth_error') {
+            this.reconnectExhausted = true;
             this.setState('error', 'Unable to reconnect to realtime server');
           }
         });
@@ -146,7 +175,11 @@ class SocketService {
             return;
           }
 
-          this.setState('error', readable);
+          if (this.reconnectExhausted) {
+            this.setState('error', readable);
+          } else {
+            this.setState('reconnecting', readable);
+          }
         });
 
         socket.on('session:revoked', (payload) => {
@@ -235,10 +268,57 @@ class SocketService {
     this.intentionalDisconnect = true;
     this.connectAttemptId += 1;
     this.hasAttemptedRefresh = false;
+    this.reconnectExhausted = false;
+    this.lastDisconnectedAt = null;
+    this.settlePendingOpsAsUnknown();
     if (this.socket) {
       this.socket.disconnect();
     }
     this.setState('disconnected', null);
+  }
+
+  /**
+   * Resumes connection after `io server disconnect`, exhausted reconnect attempts, or returning
+   * online / visible. Refreshes auth cookies first when offline longer than 10 minutes.
+   */
+  resumeIfNeeded(): void {
+    if (this.intentionalDisconnect || this.state === 'auth_error' || this.refreshInFlight) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.socket?.connected) return;
+
+    const offlineDurationMs =
+      this.lastDisconnectedAt !== null ? Date.now() - this.lastDisconnectedAt : 0;
+    const needsRefresh = offlineDurationMs >= DEFAULT_OFFLINE_REFRESH_THRESHOLD_MS;
+
+    if (needsRefresh) {
+      this.refreshInFlight = true;
+      this.setState('connecting', null);
+      void runSingleFlightRefresh()
+        .then((ok) => {
+          this.refreshInFlight = false;
+          if (this.intentionalDisconnect || this.state === 'auth_error') return;
+          if (!ok) {
+            this.intentionalDisconnect = true;
+            this.socket?.disconnect();
+            this.setState('auth_error', 'Your session expired while offline. Please sign in again.');
+            this.onAuthInvalidated?.('ACCESS_TOKEN_EXPIRED');
+            return;
+          }
+          this.reconnectExhausted = false;
+          this.connect();
+        })
+        .catch(() => {
+          this.refreshInFlight = false;
+        });
+      return;
+    }
+
+    if (this.reconnectExhausted || this.state === 'error' || this.state === 'disconnected') {
+      this.reconnectExhausted = false;
+      this.connect();
+    } else if (this.socket && !this.socket.active) {
+      this.socket.connect();
+    }
   }
 
   joinWorkspace(workspaceId: string, documentId?: string): Promise<JoinWorkspaceAck> {
@@ -285,7 +365,10 @@ class SocketService {
     this.socket.emit('canvas:transform_preview', payload);
   }
 
-  emitCanvasOps(payload: CanvasOpsSocketPayload, timeoutMs = 8_000): Promise<CanvasOpsAck> {
+  emitCanvasOps(
+    payload: CanvasOpsSocketPayload,
+    timeoutMs: number = DEFAULT_CANVAS_OPS_ACK_TIMEOUT_MS,
+  ): Promise<CanvasOpsAck> {
     if (!this.socket || !this.socket.connected) {
       return Promise.resolve({
         ok: false,
@@ -298,10 +381,23 @@ class SocketService {
     const socket = this.socket;
     return new Promise<CanvasOpsAck>((resolve) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      const settle = (ack: CanvasOpsAck) => {
         if (settled) return;
         settled = true;
-        resolve({
+        clearTimeout(timer);
+        this.pendingOpsSettlers.delete(onDisconnectSettle);
+        resolve(ack);
+      };
+      const onDisconnectSettle = () => {
+        settle({
+          ok: false,
+          error: 'ACK_TIMEOUT',
+          message: 'Connection lost while awaiting server confirmation.',
+          retryable: true,
+        });
+      };
+      const timer = setTimeout(() => {
+        settle({
           ok: false,
           error: 'ACK_TIMEOUT',
           message: 'Timed out waiting for server confirmation.',
@@ -309,11 +405,9 @@ class SocketService {
         });
       }, timeoutMs);
 
+      this.pendingOpsSettlers.add(onDisconnectSettle);
       socket.emit('canvas:ops', payload, (res) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(res);
+        settle(res);
       });
     });
   }

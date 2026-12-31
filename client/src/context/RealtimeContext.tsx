@@ -28,6 +28,10 @@ import {
   type ReactNode,
 } from 'react';
 import { socketService, type RealtimeConnectionState } from '../services/socketService';
+import {
+  postTabSyncMessage,
+  subscribeTabSyncMessages,
+} from '../utils/tabSyncChannel';
 import { useAuth } from './AuthContext';
 
 export interface MemberChangedEvent {
@@ -46,6 +50,7 @@ export interface RealtimeContextValue {
   getWorkspacePresence: (workspaceId: string) => PresenceUserDTO[];
   subscribeMemberChanged: (listener: (payload: MemberChangedEvent) => void) => () => void;
   subscribeWorkspaceUpdated: (listener: (payload: WorkspaceSummaryDTO) => void) => () => void;
+  subscribeWorkspaceArchived: (listener: (workspaceId: string) => void) => () => void;
   emitCursorMove: (payload: {
     documentId: string;
     x: number;
@@ -78,6 +83,7 @@ const DISCONNECTED_CONTEXT: RealtimeContextValue = {
   getWorkspacePresence: () => [],
   subscribeMemberChanged: () => () => {},
   subscribeWorkspaceUpdated: () => () => {},
+  subscribeWorkspaceArchived: () => () => {},
   emitCursorMove: () => {},
   emitStrokePreview: () => {},
   emitTransformPreview: () => {},
@@ -122,6 +128,7 @@ export function RealtimeProvider({
 
   const memberListenersRef = useRef(new Set<(payload: MemberChangedEvent) => void>());
   const updatedListenersRef = useRef(new Set<(payload: WorkspaceSummaryDTO) => void>());
+  const archivedListenersRef = useRef(new Set<(workspaceId: string) => void>());
   const cursorUpdateListenersRef = useRef(new Set<(payload: CursorUpdatePayload) => void>());
   const cursorRemoveListenersRef = useRef(new Set<(payload: CursorRemovePayload) => void>());
   const strokePreviewListenersRef = useRef(
@@ -163,9 +170,21 @@ export function RealtimeProvider({
       }
     };
 
+    socketService.setAuthInvalidatedHandler(() => {
+      postTabSyncMessage({ type: 'SESSION_REVOKED' });
+      setPresenceByWorkspace({});
+      clearLocalUser('/login');
+    });
+
     const handleWorkspaceUpdated: ServerToClientEvents['workspace:updated'] = (payload) => {
       for (const listener of updatedListenersRef.current) {
         listener(payload);
+      }
+      if (payload.isArchived) {
+        postTabSyncMessage({ type: 'WORKSPACE_ARCHIVED', workspaceId: payload.id });
+        for (const listener of archivedListenersRef.current) {
+          listener(payload.id);
+        }
       }
     };
 
@@ -211,11 +230,6 @@ export function RealtimeProvider({
       }
     };
 
-    socketService.setAuthInvalidatedHandler(() => {
-      setPresenceByWorkspace({});
-      clearLocalUser('/login');
-    });
-
     socketService.on('presence:update', handlePresenceUpdate);
     socketService.on('workspace:member_changed', handleMemberChanged);
     socketService.on('workspace:updated', handleWorkspaceUpdated);
@@ -245,13 +259,46 @@ export function RealtimeProvider({
   }, [enabled, clearLocalUser]);
 
   useEffect(() => {
+    if (!enabled) return;
+
+    // Advisory BroadcastChannel: never trusts auth claims or canvas data from sibling tabs.
+    const unsubTabSync = subscribeTabSyncMessages((msg) => {
+      if (msg.type === 'LOGOUT' || msg.type === 'SESSION_REVOKED') {
+        socketService.disconnect();
+        setPresenceByWorkspace({});
+        clearLocalUser('/login');
+        return;
+      }
+      if (msg.type === 'WORKSPACE_ARCHIVED') {
+        for (const listener of archivedListenersRef.current) {
+          listener(msg.workspaceId);
+        }
+      }
+    });
+
+    return unsubTabSync;
+  }, [enabled, clearLocalUser]);
+
+  useEffect(() => {
     if (!enabled || isLoading) return;
     if (isAuthenticated) {
       socketService.connect();
-    } else {
-      setPresenceByWorkspace({});
-      socketService.disconnect();
+      const onOnline = () => socketService.resumeIfNeeded();
+      const onVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          socketService.resumeIfNeeded();
+        }
+      };
+      window.addEventListener('online', onOnline);
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => {
+        window.removeEventListener('online', onOnline);
+        document.removeEventListener('visibilitychange', onVisibility);
+      };
     }
+    setPresenceByWorkspace({});
+    socketService.disconnect();
+    return undefined;
   }, [enabled, isAuthenticated, isLoading]);
 
   const joinWorkspace = useCallback(
@@ -321,6 +368,13 @@ export function RealtimeProvider({
     },
     [],
   );
+
+  const subscribeWorkspaceArchived = useCallback((listener: (workspaceId: string) => void) => {
+    archivedListenersRef.current.add(listener);
+    return () => {
+      archivedListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const emitCursorMove = useCallback(
     (payload: {
@@ -447,6 +501,7 @@ export function RealtimeProvider({
       getWorkspacePresence,
       subscribeMemberChanged,
       subscribeWorkspaceUpdated,
+      subscribeWorkspaceArchived,
       emitCursorMove,
       emitStrokePreview,
       emitTransformPreview,
@@ -468,6 +523,7 @@ export function RealtimeProvider({
       getWorkspacePresence,
       subscribeMemberChanged,
       subscribeWorkspaceUpdated,
+      subscribeWorkspaceArchived,
       emitCursorMove,
       emitStrokePreview,
       emitTransformPreview,

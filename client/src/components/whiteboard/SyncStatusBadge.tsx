@@ -61,12 +61,13 @@ export function SyncStatusBadge({
         type="button"
         onClick={onRetry}
         aria-label="Retry saving changes"
-        className="inline-flex items-center gap-1.5 rounded-full border border-[#fecdd3] bg-[#fff1f2] px-3 py-1 text-xs font-semibold text-[#be123c] transition-colors hover:bg-[#ffe4e6]"
+        className="inline-flex items-center gap-1 rounded-full border border-[#fecdd3] bg-[#fff1f2] px-2 py-0.5 text-[11px] font-semibold text-[#be123c] transition-colors hover:bg-[#ffe4e6] sm:gap-1.5 sm:px-3 sm:py-1 sm:text-xs"
       >
         <CloudOff className="h-3 w-3" />
-        <span>
+        <span className="hidden sm:inline">
           {status === 'offline' ? 'Offline' : 'Retrying…'} ({unsavedCount})
         </span>
+        <span className="tabular-nums sm:hidden">{unsavedCount}</span>
         <RefreshCw className="h-3 w-3" />
       </button>
     );
