@@ -3,8 +3,9 @@
 # Cloudflare R2 and Redis are intentionally NOT provisioned.
 # IMPORTANT: Run `npx prisma migrate deploy` explicitly with production DIRECT_URL
 # before serving traffic. Never run migrations or seeds inside startCommand.
-# Note: Verify `region: singapore`, `plan: free`, and `maxShutdownDelaySeconds: 50`
-# are accepted on Blueprint sync before switching live traffic.
+# Note: Verify `region: singapore`, `plan: free`, `maxShutdownDelaySeconds: 50`,
+# and `NODE_VERSION` are accepted on Blueprint sync before switching live traffic.
+# Keep Redis, Cloudflare R2, VITE_API_URL, and VITE_WS_URL unset.
 
 services:
   - type: web
@@ -13,13 +14,15 @@ services:
     region: singapore
     plan: free
     numInstances: 1
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm run start -w @synclayer/server
     healthCheckPath: /api/health/ready
     maxShutdownDelaySeconds: 50
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "24.16.0"
       - key: TRUST_PROXY
         value: "1"
       - key: SERVE_STATIC_SPA
