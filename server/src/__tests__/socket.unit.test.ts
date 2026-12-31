@@ -1,11 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
 import { COLLABORATOR_CURSOR_COLORS } from '@synclayer/shared';
+import { createApp } from '../app.js';
+import { createSocketServer } from '../socket/index.js';
 import { PresenceManager, pickPresenceColor } from '../socket/presenceManager.js';
 import {
   SocketRateLimiter,
   checkSocketOrigin,
   parseCookieHeader,
 } from '../socket/socketAuth.js';
+import {
+  closeHttpServerGracefully,
+  closeSocketIoGracefully,
+  createDrainTracker,
+} from '../utils/shutdown.js';
 
 describe('Phase 7A socket auth utilities & PresenceManager (unit)', () => {
   it('parses Cookie headers safely without crashing on malformed percent-encoding', () => {
@@ -219,5 +229,164 @@ describe('Phase 7A socket auth utilities & PresenceManager (unit)', () => {
 
     pm.leave(ws, 's-1');
     expect(pm.getSocketAccess(ws, 's-1')).toBeNull();
+  });
+});
+
+function rawWebSocketUpgrade(
+  port: number,
+  path: string,
+): Promise<{ status: number | undefined; headers: http.IncomingHttpHeaders }> {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64');
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path,
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+    req.setTimeout(5_000, () => {
+      req.destroy(new Error('WebSocket upgrade timed out'));
+    });
+    req.on('upgrade', (res, socket) => {
+      socket.destroy();
+      resolve({ status: res.statusCode, headers: res.headers });
+    });
+    req.on('response', (res) => {
+      res.resume();
+      resolve({ status: res.statusCode, headers: res.headers });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('Phase 8D.4 Express + Socket.IO listener attachment order (unit)', () => {
+  let activeHttpServer: http.Server | null = null;
+  let activeIo: ReturnType<typeof createSocketServer> | null = null;
+
+  afterEach(async () => {
+    if (activeIo) {
+      await closeSocketIoGracefully(activeIo);
+      activeIo = null;
+    }
+    if (activeHttpServer?.listening) {
+      await closeHttpServerGracefully(activeHttpServer);
+    }
+    activeHttpServer = null;
+  });
+
+  it('serves Engine.IO HTTP polling handshake, follow-up polling, WS 101, invalid requests, Express routes, and graceful drain', async () => {
+    const httpDrain = createDrainTracker();
+    const socketDrain = createDrainTracker();
+    let getConnectedClients = () => 0;
+    const app = createApp(() => getConnectedClients(), httpDrain);
+    activeHttpServer = http.createServer(app);
+    activeIo = createSocketServer(activeHttpServer, { drain: socketDrain });
+    getConnectedClients = () => activeIo!.engine.clientsCount;
+
+    await new Promise<void>((resolve) => activeHttpServer!.listen(0, '127.0.0.1', resolve));
+    const port = (activeHttpServer.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Initial HTTP polling handshake returns Engine.IO open packet (NOT Express 404).
+    const handshakeRes = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+    expect(handshakeRes.status).toBe(200);
+    const handshakeBody = await handshakeRes.text();
+    expect(handshakeBody.startsWith('0{')).toBe(true);
+    const openPacket = JSON.parse(handshakeBody.slice(1)) as {
+      sid: string;
+      upgrades: string[];
+    };
+    expect(typeof openPacket.sid).toBe('string');
+    expect(openPacket.sid.length).toBeGreaterThan(0);
+    expect(openPacket.upgrades).toContain('websocket');
+
+    // 2. Subsequent HTTP polling POST (Socket.IO connect packet) + GET work via Engine.IO.
+    const postRes = await fetch(
+      `${baseUrl}/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(openPacket.sid)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: '40',
+      },
+    );
+    expect(postRes.status).toBe(200);
+    expect(await postRes.text()).toBe('ok');
+
+    const pollNextRes = await fetch(
+      `${baseUrl}/socket.io/?EIO=4&transport=polling&sid=${encodeURIComponent(openPacket.sid)}`,
+    );
+    expect(pollNextRes.status).toBe(200);
+    const pollNextBody = await pollNextRes.text();
+    // Unauthenticated connect is rejected by Socket.IO auth middleware (44{...}), never Express 404.
+    expect(pollNextBody).toContain('44');
+    expect(pollNextBody).toContain('UNAUTHORIZED');
+
+    // 3. WebSocket upgrade continues returning 101 Switching Protocols.
+    const ws = await rawWebSocketUpgrade(port, '/socket.io/?EIO=4&transport=websocket');
+    expect(ws.status).toBe(101);
+
+    // 4. Invalid Socket.IO requests (unknown sid, bad EIO version, disallowed Origin) are handled by Engine.IO.
+    const unknownSidRes = await fetch(
+      `${baseUrl}/socket.io/?EIO=4&transport=polling&sid=does-not-exist`,
+    );
+    expect(unknownSidRes.status).toBe(400);
+    const unknownSidBody = (await unknownSidRes.json()) as { code?: number; message?: string };
+    expect(unknownSidBody.message).toMatch(/Session ID unknown/i);
+
+    const badEioRes = await fetch(`${baseUrl}/socket.io/?EIO=99&transport=polling`);
+    expect(badEioRes.status).toBe(400);
+    const badEioBody = (await badEioRes.json()) as { message?: string };
+    expect(badEioBody.message).toMatch(/Unsupported protocol version/i);
+
+    const evilOriginRes = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, {
+      headers: { Origin: 'https://evil-attacker.invalid' },
+    });
+    expect(evilOriginRes.status).toBe(403);
+    const evilOriginBody = (await evilOriginRes.json()) as { message?: string };
+    expect(evilOriginBody.message).toMatch(/Origin/i);
+
+    // 5. Existing Express routes and unknown API paths retain normal behavior.
+    const liveRes = await fetch(`${baseUrl}/api/health/live`);
+    expect(liveRes.status).toBe(200);
+    const liveJson = (await liveRes.json()) as { ok: boolean; data: { status: string } };
+    expect(liveJson.ok).toBe(true);
+    expect(liveJson.data.status).toBe('ok');
+
+    const rootRes = await fetch(`${baseUrl}/`);
+    expect(rootRes.status).toBe(200);
+
+    for (const missingPath of ['/api/does-not-exist', '/API/does-not-exist']) {
+      const missingRes = await fetch(`${baseUrl}${missingPath}`);
+      expect(missingRes.status).toBe(404);
+      const missingJson = (await missingRes.json()) as {
+        ok: boolean;
+        error: { code: string };
+      };
+      expect(missingJson.ok).toBe(false);
+      expect(missingJson.error.code).toBe('ROUTE_NOT_FOUND');
+    }
+
+    // 6. Graceful drain rejects new Engine.IO polling requests cleanly and keeps /api/health/live at 200.
+    httpDrain.beginDrain();
+    socketDrain.beginDrain();
+    const drainedPollRes = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+    expect(drainedPollRes.status).toBe(403);
+    const drainedPollBody = (await drainedPollRes.json()) as { message?: string };
+    expect(drainedPollBody.message).toMatch(/restarting/i);
+
+    const drainedLiveRes = await fetch(`${baseUrl}/api/health/live`);
+    expect(drainedLiveRes.status).toBe(200);
+
+    // Graceful close completes cleanly without hanging listeners.
+    await closeSocketIoGracefully(activeIo);
+    activeIo = null;
+    await closeHttpServerGracefully(activeHttpServer);
+    activeHttpServer = null;
   });
 });

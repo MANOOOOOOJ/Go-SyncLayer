@@ -46,15 +46,17 @@ if (env.serveStaticSpa && !fs.existsSync(path.join(clientDistDir, 'index.html'))
 
 const httpDrain = createDrainTracker();
 const socketOpsDrain = createDrainTracker();
-const httpServer = http.createServer();
-const io = createSocketServer(httpServer, { drain: socketOpsDrain });
-const app = createApp(() => io.engine.clientsCount, httpDrain, {
+// Register Express on httpServer BEFORE Socket.IO attaches so Engine.IO wraps Express
+// and intercepts all /socket.io/* HTTP polling and WebSocket requests cleanly.
+let getConnectedClients = () => 0;
+const app = createApp(() => getConnectedClients(), httpDrain, {
   trustProxy: env.trustProxy,
   staticSpaDir: env.serveStaticSpa ? clientDistDir : null,
   isProd: env.isProd,
 });
-
-httpServer.on('request', app);
+const httpServer = http.createServer(app);
+const io = createSocketServer(httpServer, { drain: socketOpsDrain });
+getConnectedClients = () => io.engine.clientsCount;
 
 const shutdownController = createGracefulShutdownController({
   httpDrain,

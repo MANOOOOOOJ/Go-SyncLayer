@@ -138,10 +138,12 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
   beforeAll(async () => {
     assertAllowedTestDatabase();
     guardPassed = true;
-    httpServer = http.createServer();
+    // Register Express BEFORE Socket.IO attaches so Engine.IO intercepts /socket.io/* polling.
+    let getConnectedClients = () => 0;
+    const app = createApp(() => getConnectedClients());
+    httpServer = http.createServer(app);
     io = createSocketServer(httpServer, { sessionRecheckIntervalMs: 60_000 });
-    const app = createApp(() => io.engine.clientsCount);
-    httpServer.on('request', app);
+    getConnectedClients = () => io.engine.clientsCount;
 
     await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
     const port = (httpServer.address() as AddressInfo).port;
@@ -860,5 +862,42 @@ describe.skipIf(!runLive)('Phase 7A Socket.IO auth, room RBAC, revocation & mult
       sGuest.disconnect();
     },
     120_000,
+  );
+
+  it(
+    'supports authenticated HTTP long-polling handshake and workspace join (Phase 8D.4)',
+    async () => {
+      const handshakeRes = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`, {
+        headers: { Origin: ALLOWED_ORIGIN },
+      });
+      expect(handshakeRes.status).toBe(200);
+      const handshakeText = await handshakeRes.text();
+      expect(handshakeText.startsWith('0{')).toBe(true);
+
+      const pollSocket = createClient(baseUrl, {
+        transports: ['polling'],
+        upgrade: false,
+        reconnection: false,
+        extraHeaders: {
+          Origin: ALLOWED_ORIGIN,
+          Cookie: outsiderCookie,
+        },
+      });
+      openSockets.push(pollSocket);
+      await waitForConnect(pollSocket);
+
+      const joinAck = await emitJoin(pollSocket, {
+        workspaceId: publicWsId,
+        documentId: otherWsDocId,
+      });
+      // publicWsId was archived by the prior test, so GUEST join fails with WORKSPACE_ARCHIVED
+      // proving HTTP polling reached authenticated Socket.IO RBAC cleanly (never Express 404).
+      expect(joinAck.ok).toBe(false);
+      if (!joinAck.ok) {
+        expect(joinAck.error).toBe('WORKSPACE_ARCHIVED');
+      }
+      pollSocket.disconnect();
+    },
+    60_000,
   );
 });
