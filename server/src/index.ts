@@ -1,4 +1,7 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { disconnectDatabase } from './config/db.js';
 import { env } from './config/env.js';
@@ -29,11 +32,27 @@ if (env.isR2Configured) {
   setDefaultAssetStorage(null);
 }
 
+const clientDistDir = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../client/dist',
+);
+
+if (env.serveStaticSpa && !fs.existsSync(path.join(clientDistDir, 'index.html'))) {
+  logger.error(
+    'Production SPA build is missing (client/dist/index.html not found). Run `npm run build` before starting with SERVE_STATIC_SPA=true.',
+  );
+  process.exit(1);
+}
+
 const httpDrain = createDrainTracker();
 const socketOpsDrain = createDrainTracker();
 const httpServer = http.createServer();
 const io = createSocketServer(httpServer, { drain: socketOpsDrain });
-const app = createApp(() => io.engine.clientsCount, httpDrain);
+const app = createApp(() => io.engine.clientsCount, httpDrain, {
+  trustProxy: env.trustProxy,
+  staticSpaDir: env.serveStaticSpa ? clientDistDir : null,
+  isProd: env.isProd,
+});
 
 httpServer.on('request', app);
 
@@ -49,10 +68,12 @@ const shutdownController = createGracefulShutdownController({
   exit: (code) => process.exit(code),
 });
 
-httpServer.listen(env.PORT, () => {
-  logger.info(`Go-SyncLayer server listening on http://localhost:${env.PORT}`, {
+httpServer.listen(env.PORT, '0.0.0.0', () => {
+  logger.info(`Go-SyncLayer server listening on http://0.0.0.0:${env.PORT}`, {
     env: env.NODE_ENV,
     allowedOrigins: env.allowedOrigins,
+    trustProxy: env.trustProxy,
+    serveStaticSpa: env.serveStaticSpa,
     databaseConfigured: env.isDatabaseConfigured,
     r2Configured: env.isR2Configured,
     drainTimeoutMs: DEFAULT_DRAIN_TIMEOUT_MS,

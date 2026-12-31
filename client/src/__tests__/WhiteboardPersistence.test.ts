@@ -159,74 +159,79 @@ describe('Phase 6D autosave queue, coalescing, retries, conflicts, and history',
   });
 
   it('retries transient failures with the SAME clientBatchId and halts cleanly on 401/403/409/400', async () => {
-    const batchIds: string[] = [];
-    let attempt = 0;
-    const transport = makeTransport(async (req) => {
-      batchIds.push(req.clientBatchId);
-      attempt += 1;
-      if (attempt === 1) throw new Error('Network dropped');
-      return {
-        clientBatchId: req.clientBatchId,
-        documentRevision: 1,
-        appliedObjects: [],
-        rejected: [],
-        replayed: true,
-      };
-    });
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const batchIds: string[] = [];
+      let attempt = 0;
+      const transport = makeTransport(async (req) => {
+        batchIds.push(req.clientBatchId);
+        attempt += 1;
+        if (attempt === 1) throw new Error('Network dropped');
+        return {
+          clientBatchId: req.clientBatchId,
+          documentRevision: 1,
+          appliedObjects: [],
+          rejected: [],
+          replayed: true,
+        };
+      });
 
-    const statuses: string[] = [];
-    const queue = new AutosaveQueue({
-      transport,
-      getBaseRevision: () => 0,
-      getServerKnownIds: () => new Set(),
-      onStatusChange: (s) => statuses.push(s.status),
-      onBatchAck: vi.fn(),
-    });
+      const statuses: string[] = [];
+      const queue = new AutosaveQueue({
+        transport,
+        getBaseRevision: () => 0,
+        getServerKnownIds: () => new Set(),
+        onStatusChange: (s) => statuses.push(s.status),
+        onBatchAck: vi.fn(),
+      });
 
-    queue.enqueue([makeCreateOp('retry-1')]);
-    await vi.advanceTimersByTimeAsync(750);
-    expect(attempt).toBe(1);
-    expect(statuses).toContain('retrying');
+      queue.enqueue([makeCreateOp('retry-1')]);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(attempt).toBe(1);
+      expect(statuses).toContain('retrying');
 
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(attempt).toBe(2);
-    expect(batchIds[0]).toBe(batchIds[1]);
-    expect(queue.getSnapshot().status).toBe('saved');
-    queue.dispose();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(attempt).toBe(2);
+      expect(batchIds[0]).toBe(batchIds[1]);
+      expect(queue.getSnapshot().status).toBe('saved');
+      queue.dispose();
 
-    // 401 halts retrying immediately without losing local pending batch
-    const authTransport = makeTransport(async () => {
-      throw new ApiClientError(401, 'SESSION_REVOKED', 'Session expired');
-    });
-    const authQueue = new AutosaveQueue({
-      transport: authTransport,
-      getBaseRevision: () => 0,
-      getServerKnownIds: () => new Set(),
-      onBatchAck: vi.fn(),
-    });
-    authQueue.enqueue([makeCreateOp('auth-1')]);
-    await vi.advanceTimersByTimeAsync(750);
-    expect(authQueue.getSnapshot().status).toBe('auth_error');
-    expect(authQueue.getSnapshot().hasUnsaved).toBe(true);
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(authTransport.sendOps).toHaveBeenCalledTimes(1);
-    authQueue.dispose();
+      // 401 halts retrying immediately without losing local pending batch
+      const authTransport = makeTransport(async () => {
+        throw new ApiClientError(401, 'SESSION_REVOKED', 'Session expired');
+      });
+      const authQueue = new AutosaveQueue({
+        transport: authTransport,
+        getBaseRevision: () => 0,
+        getServerKnownIds: () => new Set(),
+        onBatchAck: vi.fn(),
+      });
+      authQueue.enqueue([makeCreateOp('auth-1')]);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(authQueue.getSnapshot().status).toBe('auth_error');
+      expect(authQueue.getSnapshot().hasUnsaved).toBe(true);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(authTransport.sendOps).toHaveBeenCalledTimes(1);
+      authQueue.dispose();
 
-    // 409 archived stops retrying immediately
-    const archTransport = makeTransport(async () => {
-      throw new ApiClientError(409, 'WORKSPACE_ARCHIVED', 'Archived');
-    });
-    const archQueue = new AutosaveQueue({
-      transport: archTransport,
-      getBaseRevision: () => 0,
-      getServerKnownIds: () => new Set(),
-      onBatchAck: vi.fn(),
-    });
-    archQueue.enqueue([makeCreateOp('arch-1')]);
-    await vi.advanceTimersByTimeAsync(750);
-    expect(archQueue.getSnapshot().status).toBe('read_only_error');
-    expect(archQueue.getSnapshot().hasUnsaved).toBe(true);
-    archQueue.dispose();
+      // 409 archived stops retrying immediately
+      const archTransport = makeTransport(async () => {
+        throw new ApiClientError(409, 'WORKSPACE_ARCHIVED', 'Archived');
+      });
+      const archQueue = new AutosaveQueue({
+        transport: archTransport,
+        getBaseRevision: () => 0,
+        getServerKnownIds: () => new Set(),
+        onBatchAck: vi.fn(),
+      });
+      archQueue.enqueue([makeCreateOp('arch-1')]);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(archQueue.getSnapshot().status).toBe('read_only_error');
+      expect(archQueue.getSnapshot().hasUnsaved).toBe(true);
+      archQueue.dispose();
+    } finally {
+      randomSpy.mockRestore();
+    }
   });
 
   it('ignores late acks after dispose() (document switch safety)', async () => {

@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import * as db from '../config/db.js';
 import { createDrainTracker } from '../utils/shutdown.js';
@@ -164,5 +167,170 @@ describe('Server smoke tests', () => {
     const res = await slowReq;
     expect(res.status).toBe(200);
     expect(await drainPromise).toEqual({ drained: true, remaining: 0 });
+  });
+});
+
+describe('Phase 8A trust proxy, same-origin SPA serving & CSP', () => {
+  const tempDirs: string[] = [];
+
+  function makeFakeSpaDist(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synclayer-spa-test-'));
+    tempDirs.push(dir);
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'index.html'),
+      '<!doctype html><html><head><title>SyncLayer SPA Test</title></head><body><div id="root"></div></body></html>',
+    );
+    fs.writeFileSync(path.join(dir, 'assets', 'index-abc123.js'), 'console.log("ok");');
+    fs.writeFileSync(path.join(dir, 'robots.txt'), 'User-agent: *\nAllow: /\n');
+    return dir;
+  }
+
+  afterAll(() => {
+    for (const dir of tempDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves SPA index.html on root & deep routes, caches hashed assets, and never swallows /api, /socket.io, or missing assets', async () => {
+    const spaDir = makeFakeSpaDist();
+    const spaApp = createApp(() => 0, undefined, { staticSpaDir: spaDir, isProd: true });
+
+    const rootRes = await request(spaApp).get('/');
+    expect(rootRes.status).toBe(200);
+    expect(rootRes.headers['content-type']).toContain('text/html');
+    expect(rootRes.headers['cache-control']).toBe('no-cache');
+    expect(rootRes.text).toContain('SyncLayer SPA Test');
+
+    // Deep frontend SPA routes return index.html
+    for (const route of [
+      '/dashboard',
+      '/explore',
+      '/invite',
+      '/workspaces/11111111-1111-4111-8111-111111111111/boards/22222222-2222-4222-8222-222222222222',
+    ]) {
+      const r = await request(spaApp).get(route);
+      expect(r.status).toBe(200);
+      expect(r.headers['content-type']).toContain('text/html');
+      expect(r.headers['cache-control']).toBe('no-cache');
+    }
+
+    // Hashed asset served with immutable cache
+    const assetRes = await request(spaApp).get('/assets/index-abc123.js');
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers['cache-control']).toContain('immutable');
+    expect(assetRes.text).toContain('console.log');
+
+    // Root static file served directly
+    const robotsRes = await request(spaApp).get('/robots.txt');
+    expect(robotsRes.status).toBe(200);
+    expect(robotsRes.text).toContain('User-agent');
+
+    // Missing hashed asset returns 404 (NOT SPA HTML)
+    const missingAsset = await request(spaApp).get('/assets/missing-999.js');
+    expect(missingAsset.status).toBe(404);
+    expect(missingAsset.headers['content-type'] ?? '').not.toContain('text/html');
+
+    // Missing file with extension returns 404 JSON (NOT SPA HTML)
+    const missingExt = await request(spaApp).get('/favicon.ico');
+    expect(missingExt.status).toBe(404);
+    expect(missingExt.headers['content-type'] ?? '').not.toContain('text/html');
+
+    // Unknown API endpoint returns structured 404 JSON
+    const api404 = await request(spaApp).get('/api/does-not-exist');
+    expect(api404.status).toBe(404);
+    expect(api404.body).toEqual({
+      ok: false,
+      error: {
+        code: 'ROUTE_NOT_FOUND',
+        message: 'Route not found: GET /api/does-not-exist',
+      },
+    });
+
+    // Socket.IO path is NOT swallowed by SPA fallback
+    const socketPath = await request(spaApp).get('/socket.io/?EIO=4&transport=polling');
+    expect(socketPath.status).toBe(404);
+    expect(socketPath.body?.error?.code).toBe('ROUTE_NOT_FOUND');
+    expect(socketPath.headers['content-type'] ?? '').not.toContain('text/html');
+
+    // Case-insensitive API, Socket.IO, and static asset paths behave identically to lowercase
+    for (const upperApiPath of ['/API', '/API/missing']) {
+      const r = await request(spaApp).get(upperApiPath);
+      expect(r.status).toBe(404);
+      expect(r.headers['content-type'] ?? '').toContain('application/json');
+      expect(r.body?.error?.code).toBe('ROUTE_NOT_FOUND');
+    }
+
+    for (const upperSocketPath of ['/SOCKET.IO/', '/SOCKET.IO/?EIO=4&transport=polling']) {
+      const r = await request(spaApp).get(upperSocketPath);
+      expect(r.status).toBe(404);
+      expect(r.headers['content-type'] ?? '').not.toContain('text/html');
+      expect(r.body?.error?.code).toBe('ROUTE_NOT_FOUND');
+    }
+
+    const upperAsset = await request(spaApp).get('/ASSETS/index-abc123.js');
+    expect(upperAsset.status).toBe(200);
+    expect(upperAsset.headers['cache-control']).toContain('immutable');
+    const upperMissingAsset = await request(spaApp).get('/ASSETS/missing-999.js');
+    expect(upperMissingAsset.status).toBe(404);
+    expect(upperMissingAsset.headers['content-type'] ?? '').not.toContain('text/html');
+
+    // Uppercase asset read remains exempt from drain tracking, matching lowercase `/assets/`
+    const drainTracker = createDrainTracker();
+    const drainSpaApp = createApp(() => 0, drainTracker, { staticSpaDir: spaDir, isProd: true });
+    drainTracker.beginDrain();
+    const upperAssetDuringDrain = await request(drainSpaApp).get('/ASSETS/index-abc123.js');
+    expect(upperAssetDuringDrain.status).toBe(200);
+    const upperApiWriteDuringDrain = await request(drainSpaApp)
+      .post('/API/workspaces')
+      .set('Origin', 'http://localhost:5173')
+      .send({ name: 'Blocked' });
+    expect(upperApiWriteDuringDrain.status).toBe(503);
+    expect(upperApiWriteDuringDrain.body?.error?.code).toBe('SERVER_DRAINING');
+  });
+
+  it('fails fast with a clear error when staticSpaDir is configured without index.html', () => {
+    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'synclayer-empty-spa-'));
+    tempDirs.push(emptyDir);
+    expect(() => createApp(() => 0, undefined, { staticSpaDir: emptyDir })).toThrow(
+      /Production SPA build is missing/i,
+    );
+  });
+
+  it('emits a tight production CSP allowing Google Fonts, blob/data images, and wss: without unsafe-eval or unsafe-inline scripts', async () => {
+    const spaDir = makeFakeSpaDist();
+    const prodApp = createApp(() => 0, undefined, { staticSpaDir: spaDir, isProd: true });
+    const res = await request(prodApp).get('/');
+    const csp = res.headers['content-security-policy'] ?? '';
+
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).not.toContain("'unsafe-eval'");
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+    expect(csp).toContain('https://fonts.googleapis.com');
+    expect(csp).toContain('https://fonts.gstatic.com');
+    expect(csp).toMatch(/img-src[^;]*blob:/);
+    expect(csp).toMatch(/img-src[^;]*data:/);
+    expect(csp).toContain("connect-src 'self' wss:");
+    expect(csp).not.toMatch(/connect-src[^;]*\bws:/);
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("object-src 'none'");
+  });
+
+  it('applies trust proxy before rate limiting so X-Forwarded-For honors 1 hop cleanly', async () => {
+    const proxyApp = createApp(() => 0, undefined, { trustProxy: 1 });
+    expect(proxyApp.get('trust proxy')).toBe(1);
+
+    const probeSpy = vi.spyOn(db, 'probeDatabaseHealth').mockResolvedValueOnce({ state: 'up' });
+    const errorSpy = vi.spyOn(console, 'error');
+    const res = await request(proxyApp)
+      .get('/api/health/ready')
+      .set('X-Forwarded-For', '203.0.113.10');
+
+    expect(res.status).toBe(200);
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    const logged = errorSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(logged).not.toContain('ERR_ERL_UNEXPECTED_X_FORWARDED_FOR');
+    errorSpy.mockRestore();
   });
 });

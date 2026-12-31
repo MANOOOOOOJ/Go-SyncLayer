@@ -1,0 +1,43 @@
+# Go-SyncLayer — Render Blueprint (Option A: Single-Origin Node Service)
+# Single-node architecture: React SPA + Express API + Socket.IO on one HTTPS origin.
+# Cloudflare R2 and Redis are intentionally NOT provisioned.
+# IMPORTANT: Run `npx prisma migrate deploy` explicitly with production DIRECT_URL
+# before serving traffic. Never run migrations or seeds inside startCommand.
+# Note: Verify `region: singapore`, `plan: free`, and `maxShutdownDelaySeconds: 50`
+# are accepted on Blueprint sync before switching live traffic.
+
+services:
+  - type: web
+    name: go-synclayer
+    runtime: node
+    region: singapore
+    plan: free
+    numInstances: 1
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start -w @synclayer/server
+    healthCheckPath: /api/health/ready
+    maxShutdownDelaySeconds: 50
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: SERVE_STATIC_SPA
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAME_SITE
+        value: lax
+      - key: ASSET_MAX_CONCURRENT_UPLOADS
+        value: "2"
+      # Dashboard-managed secrets & environment-specific values (never commit values):
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: JWT_REFRESH_SECRET
+        sync: false
